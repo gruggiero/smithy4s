@@ -237,3 +237,40 @@ structure bincompatAdded {
 /// as Dynamic Hint Bindings rather than Static ones
 @trait(selector: "[trait|trait]")
 structure renderAsDynamicBinding {}
+
+/// Declares that a structure's fields are derived from expressions
+/// evaluated over one or more source structures.
+/// The codegen generates typed constructor methods in the companion object.
+/// Each entry specifies a source structure and a mapping of target field
+/// names to JMESPath-inspired expression strings.
+@tags(["nocodegen"])
+@trait(selector: "structure")
+list derivedFrom {
+    member: Derivation
+}
+
+/// A single derivation source with field mappings.
+@tags(["nocodegen"])
+structure Derivation {
+    /// The source structure shape to derive from.
+    @required
+    @idRef(failWhenMissing: true, selector: "structure")
+    source: String
+
+    /// Name for the source parameter in the generated constructor.
+    /// Defaults to the uncapitalized source shape name.
+    as: String
+
+    /// Map of target field name to expression string.
+    /// Fields not listed here become extra parameters in the constructor.
+    /// Optional unmapped fields are excluded from the constructor.
+    @required
+    mappings: ExpressionMap
+}
+
+/// Map of target field name to expression string.
+@tags(["nocodegen"])
+map ExpressionMap {
+    key: String
+    value: String
+}

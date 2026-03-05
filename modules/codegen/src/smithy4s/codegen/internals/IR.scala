@@ -83,7 +83,9 @@ private[internals] case class Product(
     mixins: List[Type],
     recursive: Boolean,
     hints: List[Hint] = Nil,
-    isMixin: Boolean
+    isMixin: Boolean,
+    referenceConstructors: List[ReferenceConstructor] = Nil,
+    derivedConstructors: List[DerivedConstructor] = Nil
 ) extends Decl {
   def isBincompatFriendly = hints.contains(Hint.BincompatFriendly)
 }
@@ -151,6 +153,25 @@ private[internals] case class StreamingField(
     name: String,
     tpe: Type,
     hints: List[Hint]
+)
+
+private[internals] case class ReferenceConstructor(
+    resourceName: String,
+    resourceType: Type,
+    identifierMappings: Map[String, String],
+    extraParams: List[Field]
+)
+
+private[internals] case class DerivedSource(
+    sourceName: String,
+    sourceType: Type,
+    paramName: String
+)
+
+private[internals] case class DerivedConstructor(
+    sources: List[DerivedSource],
+    fieldExpressions: List[(String, String, DerivedExpr)],
+    extraParams: List[Field]
 )
 
 private[internals] object Field {

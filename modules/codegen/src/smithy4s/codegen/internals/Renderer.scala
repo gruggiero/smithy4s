@@ -189,6 +189,58 @@ private[internals] class Renderer(compilationUnit: CompilationUnit) { self =>
       renderEnum(shapeId, enumeration.nameRef, tag, values, hints)
   }
 
+  private def renderExprRef(expr: DerivedExpr): Line = {
+    val (compiled: Line, _: Boolean) =
+      compileDerivedExprTyped(expr, Line("x"), isInOptionalContext = false)
+    line"x => $compiled"
+  }
+
+  private def renderFunctionCall(
+      name: String,
+      args: List[Line]
+  ): Line = {
+    val arg0: Line = args.headOption.getOrElse(Line(""))
+    val arg1: Line = args.drop(1).headOption.getOrElse(Line(""))
+    name match {
+      case "length" =>
+        line"$arg0.size"
+      case "sum" =>
+        line"$arg0.sum"
+      case "avg" =>
+        line"($arg0.sum.toFloat / $arg0.size.toFloat)"
+      case "min" =>
+        line"$arg0.min"
+      case "max" =>
+        line"$arg0.max"
+      case "reverse" =>
+        line"$arg0.reverse"
+      case "contains" =>
+        line"$arg0.contains($arg1)"
+      case "join" =>
+        line"$arg1.mkString($arg0)"
+      case "keys" =>
+        line"$arg0.keys.toList"
+      case "values" =>
+        line"$arg0.values.toList"
+      case "starts_with" =>
+        line"$arg0.startsWith($arg1)"
+      case "ends_with" =>
+        line"$arg0.endsWith($arg1)"
+      case "to_string" =>
+        line"$arg0.toString"
+      case "sort_by" =>
+        line"$arg0.sortBy($arg1)"
+      case "min_by" =>
+        line"$arg0.minBy($arg1)"
+      case "max_by" =>
+        line"$arg0.maxBy($arg1)"
+      case "map" =>
+        line"$arg0.map($arg1)"
+      case other =>
+        line"sys.error(${renderStringLiteral(s"Unsupported derived expression function: $other")})"
+    }
+  }
+
   private def deprecationAnnotation(hints: List[Hint]): Line = {
     hints
       .collectFirst { case h: Hint.Deprecated => h }
@@ -746,6 +798,8 @@ private[internals] class Renderer(compilationUnit: CompilationUnit) { self =>
             // format: on
           ).when(fields.nonEmpty)
         },
+        renderReferenceConstructors(product, isBincompatFriendly),
+        renderDerivedConstructors(product, isBincompatFriendly),
         bincompatCompanionMembers,
         newline,
         if (fields.nonEmpty) {
@@ -803,7 +857,342 @@ private[internals] class Renderer(compilationUnit: CompilationUnit) { self =>
         renderTypeclasses(product.hints, product.nameRef),
         additionalLines
       )
-    )
+      )
+  }
+
+  private def renderReferenceConstructors(
+      product: Product,
+      isBincompatFriendly: Boolean
+  ): Lines = {
+    if (product.referenceConstructors.isEmpty) Lines.empty
+    else {
+      product.referenceConstructors.map { refConstructor =>
+        val resourceName = refConstructor.resourceName
+        val methodName = s"from$resourceName"
+
+        val resourceParamName = resourceName.toLowerCase
+
+        val identifierFields = product.fields.filter { field =>
+          refConstructor.identifierMappings.values.toSet.contains(field.name)
+        }
+
+        val extraParams = refConstructor.extraParams
+
+        val allParams =
+          line"$resourceParamName: ${refConstructor.resourceType}" ::
+            extraParams.map { field =>
+              line"${field.name}: ${Line.fieldType(field)}"
+            }
+
+        val paramList = allParams.intercalate(Line.comma)
+
+        val fieldAssignments = {
+          val idAssignments = identifierFields.map { field =>
+            val (idName, memberName) =
+              refConstructor.identifierMappings.find(_._2 == field.name).get
+            line"$memberName = $resourceParamName.$idName"
+          }
+
+          val extraAssignments = extraParams.map { field =>
+            line"${field.name} = ${field.name}"
+          }
+
+          (idAssignments ++ extraAssignments).intercalate(Line.comma)
+        }
+
+        val constructorCall = if (isBincompatFriendly)
+          s"new ${product.name}"
+        else
+          product.name
+
+        lines(
+          Line.empty,
+          line"def $methodName($paramList): ${product.nameRef} = $constructorCall($fieldAssignments)"
+        )
+      }.foldLeft(Lines.empty)(_ ++ _)
+    }
+  }
+
+  private def renderDerivedConstructors(
+      product: Product,
+      isBincompatFriendly: Boolean
+  ): Lines = {
+    if (product.derivedConstructors.isEmpty) Lines.empty
+    else {
+      product.derivedConstructors.map { dc: DerivedConstructor =>
+        val methodName: String = {
+          val sourceNames: List[String] = dc.sources.map(_.sourceName)
+          "from" + sourceNames.mkString("And")
+        }
+
+        val sourceParams: List[Line] = dc.sources.map {
+          ds: DerivedSource =>
+            line"${ds.paramName}: ${ds.sourceType}"
+        }
+
+        val allParams: List[Line] =
+          sourceParams ++ dc.extraParams.map { field: Field =>
+            line"${field.name}: ${Line.fieldType(field)}"
+          }
+
+        val paramList: Line = allParams.intercalate(Line.comma)
+
+        val fieldAssignments: Line = {
+          val exprAssignments: List[Line] = dc.fieldExpressions.map {
+            case (targetField: String, sourceParamName: String, expr: DerivedExpr) =>
+              val compiledExpr: Line =
+                compileDerivedExpr(expr, Line(sourceParamName))
+              line"$targetField = $compiledExpr"
+          }
+
+          val extraAssignments: List[Line] = dc.extraParams.map {
+            field: Field =>
+              line"${field.name} = ${field.name}"
+          }
+
+          (exprAssignments ++ extraAssignments).intercalate(Line.comma)
+        }
+
+        val constructorCall: String = if (isBincompatFriendly)
+          s"new ${product.name}"
+        else
+          product.name
+
+        lines(
+          Line.empty,
+          line"def $methodName($paramList): ${product.nameRef} = $constructorCall($fieldAssignments)"
+        )
+      }.foldLeft(Lines.empty)(_ ++ _)
+    }
+  }
+
+  private def compileDerivedExpr(
+      expr: DerivedExpr,
+      sourceVar: Line
+  ): Line = {
+    val (compiled: Line, _: Boolean) =
+      compileDerivedExprTyped(expr, sourceVar, isInOptionalContext = false)
+    compiled
+  }
+
+  private[internals] def compileDerivedExprForTest(
+      expr: DerivedExpr,
+      sourceVar: Line
+  ): Line =
+    compileDerivedExpr(expr, sourceVar)
+
+  private def compileDerivedExprTyped(
+      expr: DerivedExpr,
+      sourceVar: Line,
+      isInOptionalContext: Boolean
+  ): (Line, Boolean) = expr match {
+    case DerivedExpr.Identifier(name: String, isOptional: Boolean) =>
+      val access: Line = line"$sourceVar.$name"
+      (access, isOptional || isInOptionalContext)
+
+    case DerivedExpr.Current =>
+      (sourceVar, isInOptionalContext)
+
+    case DerivedExpr.SubExpr(left: DerivedExpr, right: DerivedExpr) =>
+      val (leftCompiled: Line, leftIsOptional: Boolean) =
+        compileDerivedExprTyped(left, sourceVar, isInOptionalContext)
+      if (leftIsOptional) {
+        val (innerCompiled: Line, innerIsOptional: Boolean) =
+          compileDerivedExprTyped(right, Line("_"), isInOptionalContext = false)
+        val chainMethod: String =
+          if (innerIsOptional) "flatMap" else "map"
+        val result: Line = line"$leftCompiled.$chainMethod($innerCompiled)"
+        (result, true)
+      } else {
+        compileDerivedExprTyped(right, leftCompiled, isInOptionalContext = false)
+      }
+
+    case DerivedExpr.WildcardProjection(
+          source: DerivedExpr,
+          projected: DerivedExpr
+        ) =>
+      val (sourceCompiled: Line, sourceIsOptional: Boolean) =
+        compileDerivedExprTyped(source, sourceVar, isInOptionalContext)
+      val (projectedCompiled: Line, _: Boolean) =
+        compileDerivedExprTyped(projected, Line("_"), isInOptionalContext = false)
+      val mapExpr: Line =
+        if (sourceIsOptional)
+          line"$sourceCompiled.map(_.map($projectedCompiled))"
+        else
+          line"$sourceCompiled.map($projectedCompiled)"
+      (mapExpr, sourceIsOptional)
+
+    case DerivedExpr.Flatten(source: DerivedExpr) =>
+      val (sourceCompiled: Line, sourceIsOptional: Boolean) =
+        compileDerivedExprTyped(source, sourceVar, isInOptionalContext)
+      val flattenExpr: Line =
+        if (sourceIsOptional)
+          line"$sourceCompiled.map(_.flatten)"
+        else
+          line"$sourceCompiled.flatten"
+      (flattenExpr, sourceIsOptional)
+
+    case DerivedExpr.Literal(literal: LiteralExpr) =>
+      val rendered: Line = renderLiteralExpr(literal)
+      (rendered, isInOptionalContext)
+
+    case DerivedExpr.FilterExpr(source: DerivedExpr, predicate: PredicateExpr) =>
+      val (sourceCompiled: Line, sourceIsOptional: Boolean) =
+        compileDerivedExprTyped(source, sourceVar, isInOptionalContext)
+      val predicateCompiled: Line =
+        compilePredicate(predicate, Line("_"))
+      val filterExpr: Line =
+        if (sourceIsOptional)
+          line"$sourceCompiled.map(_.filter($predicateCompiled))"
+        else
+          line"$sourceCompiled.filter($predicateCompiled)"
+      (filterExpr, sourceIsOptional)
+
+    case DerivedExpr.IndexExpr(source: DerivedExpr, index: Int) =>
+      val (sourceCompiled: Line, sourceIsOptional: Boolean) =
+        compileDerivedExprTyped(source, sourceVar, isInOptionalContext)
+      val indexExpr: Line =
+        if (index == -1) line"list.lastOption"
+        else if (index == 0) line"list.headOption"
+        else line"list.lift($index)"
+      val directIndexExpr: Line =
+        if (index == -1) line"$sourceCompiled.lastOption"
+        else if (index == 0) line"$sourceCompiled.headOption"
+        else line"$sourceCompiled.lift($index)"
+      val compiled: Line =
+        if (sourceIsOptional) line"$sourceCompiled.flatMap(list => $indexExpr)"
+        else line"$directIndexExpr"
+      (compiled, true)
+
+    case DerivedExpr.FunctionCall(name: String, args: List[ExprArg]) =>
+      val compiledArgs: List[(Line, Boolean)] = args.map {
+        case ExprArg.ExprValue(value: DerivedExpr) =>
+          compileDerivedExprTyped(value, sourceVar, isInOptionalContext)
+        case ExprArg.ExprRef(value: DerivedExpr) =>
+          (renderExprRef(value), false)
+      }
+      val optionalArgs: List[(Line, Int)] =
+        compiledArgs.zipWithIndex.collect {
+          case ((argLine: Line, true), index: Int) => (argLine, index)
+        }
+      val compiledLines: List[Line] = compiledArgs.map(_._1)
+      val adjustedArgs: List[Line] = optionalArgs.foldLeft(compiledLines) {
+        case (acc: List[Line], (_: Line, index: Int)) =>
+          acc.updated(index, Line(s"_arg$index"))
+      }
+      val baseCall: Line = renderFunctionCall(name, adjustedArgs)
+      val optionalResult: Boolean =
+        optionalArgs.nonEmpty || isInOptionalContext
+      if (optionalArgs.nonEmpty) {
+        val bindings: List[Line] = optionalArgs.map {
+          case (argLine: Line, index: Int) =>
+            line"_arg$index <- $argLine"
+        }
+        val bindingLine: Line = bindings.intercalate(Line("; "))
+        val rendered: Line = line"for { $bindingLine } yield $baseCall"
+        (rendered, true)
+      } else {
+        (baseCall, optionalResult)
+      }
+
+    case pipeExpr: DerivedExpr.PipeExpr =>
+      compilePipeExpr(pipeExpr, sourceVar, isInOptionalContext)
+  }
+
+  private def compilePipeExpr(
+      expr: DerivedExpr.PipeExpr,
+      sourceVar: Line,
+      isInOptionalContext: Boolean
+  ): (Line, Boolean) = {
+    val stages: List[DerivedExpr] = flattenPipeStages(expr)
+    val compiled: (Line, Boolean, Int) =
+      compilePipeStages(stages, sourceVar, isInOptionalContext, 0)
+    (compiled._1, compiled._2)
+  }
+
+  private def flattenPipeStages(expr: DerivedExpr): List[DerivedExpr] = expr match {
+    case DerivedExpr.PipeExpr(left, right) =>
+      flattenPipeStages(left) ++ List(right)
+    case other: DerivedExpr => List(other)
+  }
+
+  private def compilePipeStages(
+      stages: List[DerivedExpr],
+      sourceVar: Line,
+      isInOptionalContext: Boolean,
+      pipeIndex: Int
+  ): (Line, Boolean, Int) = stages match {
+    case Nil =>
+      val rendered: Line =
+        line"sys.error(${renderStringLiteral("Empty pipe expression")})"
+      (rendered, true, pipeIndex)
+    case head :: tail =>
+      val (headCompiled: Line, headIsOptional: Boolean) =
+        compileDerivedExprTyped(head, sourceVar, isInOptionalContext)
+      tail match {
+        case Nil => (headCompiled, headIsOptional, pipeIndex)
+        case _ =>
+          val pipeName: String = s"_pipe$pipeIndex"
+          val pipeNameLine: Line = Line(pipeName)
+          val nextIndex: Int = pipeIndex + 1
+          if (headIsOptional) {
+            val (innerExpr: Line, innerOptional: Boolean, innerIndex: Int) =
+              compilePipeStages(tail, pipeNameLine, isInOptionalContext = false, nextIndex)
+            val chainMethod: String =
+              if (innerOptional) "flatMap" else "map"
+            val chained: Line =
+              line"$headCompiled.$chainMethod($pipeNameLine => $innerExpr)"
+            (chained, true, innerIndex)
+          } else {
+            val (innerExpr: Line, innerOptional: Boolean, innerIndex: Int) =
+              compilePipeStages(tail, pipeNameLine, isInOptionalContext = false, nextIndex)
+            val rendered: Line =
+              line"{ val $pipeNameLine = $headCompiled; $innerExpr }"
+            (rendered, innerOptional, innerIndex)
+          }
+      }
+  }
+
+  private def renderLiteralExpr(literal: LiteralExpr): Line = literal match {
+    case LiteralExpr.StringLiteral(value: String) =>
+      renderStringLiteral(value)
+    case LiteralExpr.NumberLiteral(value: BigDecimal) =>
+      line"${value.toString}"
+    case LiteralExpr.BooleanLiteral(value: Boolean) =>
+      line"${value.toString}"
+  }
+
+  private def compilePredicate(
+      predicate: PredicateExpr,
+      sourceVar: Line
+  ): Line = predicate match {
+    case PredicateExpr.Comparison(
+          left: DerivedExpr,
+          op: ComparisonOp,
+          right: DerivedExpr
+        ) =>
+      val (leftCompiled: Line, _: Boolean) =
+        compileDerivedExprTyped(left, sourceVar, isInOptionalContext = false)
+      val (rightCompiled: Line, _: Boolean) =
+        compileDerivedExprTyped(right, sourceVar, isInOptionalContext = false)
+      line"$leftCompiled ${Line(op.symbol)} $rightCompiled"
+    case PredicateExpr.AndPred(left: PredicateExpr, right: PredicateExpr) =>
+      val leftCompiled: Line = compilePredicate(left, sourceVar)
+      val rightCompiled: Line = compilePredicate(right, sourceVar)
+      line"($leftCompiled && $rightCompiled)"
+    case PredicateExpr.OrPred(left: PredicateExpr, right: PredicateExpr) =>
+      val leftCompiled: Line = compilePredicate(left, sourceVar)
+      val rightCompiled: Line = compilePredicate(right, sourceVar)
+      line"($leftCompiled || $rightCompiled)"
+    case PredicateExpr.NotPred(inner: PredicateExpr) =>
+      val innerCompiled: Line = compilePredicate(inner, sourceVar)
+      line"!($innerCompiled)"
+    case PredicateExpr.LiteralPred(literal: LiteralExpr) =>
+      renderLiteralExpr(literal)
+    case PredicateExpr.ExprPred(expr: DerivedExpr) =>
+      val (compiled: Line, _: Boolean) =
+        compileDerivedExprTyped(expr, sourceVar, isInOptionalContext = false)
+      compiled
   }
 
   private def renderBincompatMembers(product: Product, productFQN: String): Lines = {

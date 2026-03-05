@@ -117,6 +117,62 @@ private[internals] object CollisionAvoidance {
     compilationUnit.copy(declarations = declarations)
   }
 
+  private def modDerivedExpr(expr: DerivedExpr): DerivedExpr = expr match {
+    case DerivedExpr.Identifier(name, isOptional) =>
+      DerivedExpr.Identifier(protectKeyword(uncapitalise(name)), isOptional)
+    case DerivedExpr.Current => DerivedExpr.Current
+    case DerivedExpr.SubExpr(left, right) =>
+      DerivedExpr.SubExpr(modDerivedExpr(left), modDerivedExpr(right))
+    case DerivedExpr.WildcardProjection(source, projection) =>
+      DerivedExpr.WildcardProjection(
+        modDerivedExpr(source),
+        modDerivedExpr(projection)
+      )
+    case DerivedExpr.Flatten(source) =>
+      DerivedExpr.Flatten(modDerivedExpr(source))
+    case DerivedExpr.Literal(literal: LiteralExpr) =>
+      DerivedExpr.Literal(modLiteralExpr(literal))
+    case DerivedExpr.FilterExpr(source, predicate) =>
+      DerivedExpr.FilterExpr(modDerivedExpr(source), modPredicateExpr(predicate))
+    case DerivedExpr.FunctionCall(name: String, args: List[ExprArg]) =>
+      val mappedName: String = protectKeyword(uncapitalise(name))
+      val mappedArgs: List[ExprArg] = args.map(modExprArg)
+      DerivedExpr.FunctionCall(mappedName, mappedArgs)
+    case DerivedExpr.PipeExpr(left, right) =>
+      DerivedExpr.PipeExpr(modDerivedExpr(left), modDerivedExpr(right))
+    case DerivedExpr.IndexExpr(source, index) =>
+      DerivedExpr.IndexExpr(modDerivedExpr(source), index)
+  }
+
+  private def modPredicateExpr(predicate: PredicateExpr): PredicateExpr =
+    predicate match {
+      case PredicateExpr.Comparison(left, op, right) =>
+        PredicateExpr.Comparison(
+          modDerivedExpr(left),
+          op,
+          modDerivedExpr(right)
+        )
+      case PredicateExpr.AndPred(left, right) =>
+        PredicateExpr.AndPred(modPredicateExpr(left), modPredicateExpr(right))
+      case PredicateExpr.OrPred(left, right) =>
+        PredicateExpr.OrPred(modPredicateExpr(left), modPredicateExpr(right))
+      case PredicateExpr.NotPred(inner) =>
+        PredicateExpr.NotPred(modPredicateExpr(inner))
+      case PredicateExpr.LiteralPred(literal: LiteralExpr) =>
+        PredicateExpr.LiteralPred(modLiteralExpr(literal))
+      case PredicateExpr.ExprPred(expr: DerivedExpr) =>
+        PredicateExpr.ExprPred(modDerivedExpr(expr))
+    }
+
+  private def modLiteralExpr(literal: LiteralExpr): LiteralExpr = literal
+
+  private def modExprArg(arg: ExprArg): ExprArg = arg match {
+    case ExprArg.ExprValue(value: DerivedExpr) =>
+      ExprArg.ExprValue(modDerivedExpr(value))
+    case ExprArg.ExprRef(value: DerivedExpr) =>
+      ExprArg.ExprRef(modDerivedExpr(value))
+  }
+
   private def modType(tpe: Type): Type = tpe match {
     case Type.Collection(collectionType, member, memberHints) =>
       Type.Collection(
@@ -218,6 +274,10 @@ private[internals] object CollisionAvoidance {
 
   private def modProduct(p: Product): Product = {
     import p._
+    val newReferenceConstructors: List[ReferenceConstructor] =
+      referenceConstructors.map(modReferenceConstructor)
+    val newDerivedConstructors: List[DerivedConstructor] =
+      derivedConstructors.map(modDerivedConstructor)
     Product(
       p.shapeId,
       protectKeyword(name.capitalize),
@@ -225,7 +285,69 @@ private[internals] object CollisionAvoidance {
       mixins.map(modType),
       recursive,
       hints.map(modHint),
-      isMixin
+      isMixin,
+      newReferenceConstructors,
+      newDerivedConstructors
+    )
+  }
+
+  private def modReferenceConstructor(
+      referenceConstructor: ReferenceConstructor
+  ): ReferenceConstructor = {
+    val identifierMappings: Map[String, String] =
+      referenceConstructor.identifierMappings.map {
+        case (idName: String, memberName: String) =>
+          val mappedIdName: String = protectKeyword(uncapitalise(idName))
+          val mappedMemberName: String =
+            protectKeyword(uncapitalise(memberName))
+          mappedIdName -> mappedMemberName
+      }
+    val extraParams: List[Field] =
+      referenceConstructor.extraParams.map(modField)
+    val resourceType: Type = modType(referenceConstructor.resourceType)
+    val resourceName: String =
+      protectKeyword(referenceConstructor.resourceName.capitalize)
+
+    ReferenceConstructor(
+      resourceName = resourceName,
+      resourceType = resourceType,
+      identifierMappings = identifierMappings,
+      extraParams = extraParams
+    )
+  }
+
+  private def modDerivedConstructor(
+      dc: DerivedConstructor
+  ): DerivedConstructor = {
+    val paramNameMapping: Map[String, String] = dc.sources.map {
+      ds: DerivedSource =>
+        ds.paramName -> protectKeyword(uncapitalise(ds.paramName))
+    }.toMap
+
+    val newSources: List[DerivedSource] = dc.sources.map { ds: DerivedSource =>
+      DerivedSource(
+        sourceName = protectKeyword(ds.sourceName.capitalize),
+        sourceType = modType(ds.sourceType),
+        paramName = protectKeyword(uncapitalise(ds.paramName))
+      )
+    }
+
+    val newFieldExpressions: List[(String, String, DerivedExpr)] =
+      dc.fieldExpressions.map {
+        case (targetField: String, paramName: String, expr: DerivedExpr) =>
+          val newTargetField: String =
+            protectKeyword(uncapitalise(targetField))
+          val newParamName: String =
+            paramNameMapping.getOrElse(paramName, paramName)
+          (newTargetField, newParamName, modDerivedExpr(expr))
+      }
+
+    val newExtraParams: List[Field] = dc.extraParams.map(modField)
+
+    DerivedConstructor(
+      sources = newSources,
+      fieldExpressions = newFieldExpressions,
+      extraParams = newExtraParams
     )
   }
 

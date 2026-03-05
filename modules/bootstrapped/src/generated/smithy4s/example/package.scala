@@ -62,6 +62,8 @@ package object example {
   type DefaultStringMap = smithy4s.example.DefaultStringMap.Type
   @deprecated(message = "N/A", since = "N/A")
   type DeprecatedString = smithy4s.example.DeprecatedString.Type
+  type DerivedItemList = smithy4s.example.DerivedItemList.Type
+  type DerivedStringList = smithy4s.example.DerivedStringList.Type
   type DogName = smithy4s.example.DogName.Type
   type ExtraData = smithy4s.example.ExtraData.Type
   type FancyList = smithy4s.example.FancyList.Type

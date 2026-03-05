@@ -293,7 +293,7 @@ final class RendererSpec extends munit.ScalaCheckSuite {
   }
 
   test("structure must generate final case class") {
-    val smithy =
+    val smithy: String =
       """
         |$version: "2.0"
         |
@@ -304,12 +304,234 @@ final class RendererSpec extends munit.ScalaCheckSuite {
         |}
         |""".stripMargin
 
-    val contents = generateScalaCode(smithy).values
-    val requiredString =
+    val contents: Iterable[String] = generateScalaCode(smithy).values
+    val requiredString: String =
       "final case class GetObjectInput(key: Option[String] = None)"
-    val caseClass = contents.find(_.contains(requiredString))
+    val caseClass: Option[String] =
+      contents.find((content: String) => content.contains(requiredString))
 
     assert(caseClass.isDefined)
+  }
+
+  test("resource reference constructors are skipped (resource shapes have no Scala type)") {
+    val smithy: String =
+      """
+        |$version: "2.0"
+        |
+        |namespace smithy4s.example
+        |
+        |resource City {
+        |  identifiers: {
+        |    cityId: CityId
+        |  }
+        |}
+        |
+        |string CityId
+        |
+        |@references([
+        |  { resource: City }
+        |])
+        |structure CitySummaryImplicit {
+        |  @required
+        |  cityId: CityId
+        |  @required
+        |  name: String
+        |}
+        |""".stripMargin
+
+    val contents: Iterable[String] = generateScalaCode(smithy).values
+
+    val noConstructor: Boolean = !contents.exists((content: String) =>
+      content.contains("def fromCity")
+    )
+
+    assert(noConstructor)
+  }
+
+  test("structure reference constructors with implicit field mapping") {
+    val smithy: String =
+      """
+        |$version: "2.0"
+        |
+        |namespace smithy4s.example
+        |
+        |structure ExternalProduct {
+        |  @required
+        |  productId: String
+        |  @required
+        |  name: String
+        |  @required
+        |  price: Float
+        |}
+        |
+        |@references([
+        |  { resource: ExternalProduct }
+        |])
+        |structure OurProduct {
+        |  @required
+        |  productId: String
+        |  @required
+        |  name: String
+        |  @required
+        |  inStock: Boolean
+        |}
+        |""".stripMargin
+
+    val model: software.amazon.smithy.model.Model = TestUtils.loadModel(smithy)
+    val contents: Iterable[String] = generateScalaCode(model).values
+
+    val expectedSnippets: List[String] = List(
+      "def fromExternalProduct(externalproduct: ExternalProduct, inStock: Boolean): OurProduct",
+      "OurProduct(productId = externalproduct.productId, name = externalproduct.name, inStock = inStock)"
+    )
+
+    val allPresent: Boolean = expectedSnippets.forall((snippet: String) =>
+      contents.exists((content: String) => content.contains(snippet))
+    )
+
+    assert(allPresent)
+  }
+
+  test("structure reference constructors with explicit field mapping") {
+    val smithy: String =
+      """
+        |$version: "2.0"
+        |
+        |namespace smithy4s.example
+        |
+        |structure ExternalProduct {
+        |  @required
+        |  productId: String
+        |  @required
+        |  name: String
+        |}
+        |
+        |@references([
+        |  { resource: ExternalProduct, ids: { productId: "itemId" } }
+        |])
+        |structure OurProduct {
+        |  @required
+        |  itemId: String
+        |  @required
+        |  name: String
+        |  @required
+        |  inStock: Boolean
+        |}
+        |""".stripMargin
+
+    val model: software.amazon.smithy.model.Model = TestUtils.loadModel(smithy)
+    val contents: Iterable[String] = generateScalaCode(model).values
+
+    val expectedSnippets: List[String] = List(
+      "def fromExternalProduct(externalproduct: ExternalProduct, name: String, inStock: Boolean): OurProduct",
+      "OurProduct(itemId = externalproduct.productId, name = name, inStock = inStock)"
+    )
+
+    val allPresent: Boolean = expectedSnippets.forall((snippet: String) =>
+      contents.exists((content: String) => content.contains(snippet))
+    )
+
+    assert(allPresent)
+  }
+
+  test("structure reference constructors exclude optional unmapped fields") {
+    val smithy: String =
+      """
+        |$version: "2.0"
+        |
+        |namespace smithy4s.example
+        |
+        |structure ExternalProduct {
+        |  @required
+        |  productId: String
+        |  @required
+        |  name: String
+        |}
+        |
+        |@references([
+        |  { resource: ExternalProduct }
+        |])
+        |structure OurProduct {
+        |  @required
+        |  productId: String
+        |  @required
+        |  name: String
+        |  metadata: String
+        |}
+        |""".stripMargin
+
+    val model: software.amazon.smithy.model.Model = TestUtils.loadModel(smithy)
+    val contents: Iterable[String] = generateScalaCode(model).values
+
+    val expectedSnippets: List[String] = List(
+      "def fromExternalProduct(externalproduct: ExternalProduct): OurProduct"
+    )
+
+    val unexpectedSnippets: List[String] = List(
+      "metadata: String"
+    )
+
+    val allPresent: Boolean = expectedSnippets.forall((snippet: String) =>
+      contents.exists((content: String) => content.contains(snippet))
+    )
+
+    val nonePresent: Boolean = unexpectedSnippets.forall((snippet: String) =>
+      !contents.exists((content: String) =>
+        content.contains(s"def fromExternalProduct") && content.contains(s"fromExternalProduct(externalproduct: ExternalProduct, $snippet)")
+      )
+    )
+
+    assert(allPresent && nonePresent)
+  }
+
+  test("mixed resource and structure references only generates structure constructors") {
+    val smithy: String =
+      """
+        |$version: "2.0"
+        |
+        |namespace smithy4s.example
+        |
+        |resource City {
+        |  identifiers: {
+        |    cityId: CityId
+        |  }
+        |}
+        |
+        |string CityId
+        |
+        |structure ExternalProduct {
+        |  @required
+        |  productId: String
+        |  @required
+        |  name: String
+        |}
+        |
+        |@references([
+        |  { resource: City },
+        |  { resource: ExternalProduct }
+        |])
+        |structure MixedRef {
+        |  @required
+        |  cityId: CityId
+        |  @required
+        |  productId: String
+        |  @required
+        |  name: String
+        |}
+        |""".stripMargin
+
+    val model: software.amazon.smithy.model.Model = TestUtils.loadModel(smithy)
+    val contents: Iterable[String] = generateScalaCode(model).values
+
+    val hasStructureConstructor: Boolean = contents.exists((content: String) =>
+      content.contains("def fromExternalProduct(externalproduct: ExternalProduct")
+    )
+
+    val noResourceConstructor: Boolean = !contents.exists((content: String) =>
+      content.contains("def fromCity")
+    )
+
+    assert(hasStructureConstructor && noResourceConstructor)
   }
 
   test("union should generate final case classes") {
@@ -710,5 +932,1211 @@ final class RendererSpec extends munit.ScalaCheckSuite {
       files.toString + " should contain smithy4s.example.package"
     )
 
+  }
+
+  test("derived constructor: simple field access") {
+    val smithy: String =
+      """
+        |$version: "2.0"
+        |
+        |namespace smithy4s.example
+        |
+        |use smithy4s.meta#derivedFrom
+        |
+        |structure Source {
+        |  @required
+        |  name: String
+        |  @required
+        |  age: Integer
+        |}
+        |
+        |@derivedFrom([{
+        |  source: Source,
+        |  mappings: {
+        |    name: "name"
+        |  }
+        |}])
+        |structure NameOnly {
+        |  @required
+        |  name: String
+        |}
+        |""".stripMargin
+
+    val model: Model = TestUtils.loadModel(smithy)
+    val contents: Iterable[String] = generateScalaCode(model).values
+
+    val hasConstructor: Boolean = contents.exists((content: String) =>
+      content.contains("def fromSource(source: Source")
+    )
+    assert(hasConstructor, "Should generate fromSource constructor")
+
+    val hasFieldAccess: Boolean = contents.exists((content: String) =>
+      content.contains("source.name")
+    )
+    assert(hasFieldAccess, "Should access source.name")
+  }
+
+  test("derived constructor: nested sub-expression") {
+    val smithy: String =
+      """
+        |$version: "2.0"
+        |
+        |namespace smithy4s.example
+        |
+        |use smithy4s.meta#derivedFrom
+        |
+        |structure Address {
+        |  @required
+        |  city: String
+        |  @required
+        |  zip: String
+        |}
+        |
+        |structure Customer {
+        |  @required
+        |  name: String
+        |  @required
+        |  address: Address
+        |}
+        |
+        |@derivedFrom([{
+        |  source: Customer,
+        |  mappings: {
+        |    city: "address.city"
+        |  }
+        |}])
+        |structure CustomerCity {
+        |  @required
+        |  city: String
+        |}
+        |""".stripMargin
+
+    val model: Model = TestUtils.loadModel(smithy)
+    val contents: Iterable[String] = generateScalaCode(model).values
+
+    val hasNestedAccess: Boolean = contents.exists((content: String) =>
+      content.contains("customer.address.city")
+    )
+    assert(hasNestedAccess, "Should generate nested access customer.address.city")
+  }
+
+  test("derived constructor: field renaming") {
+    val smithy: String =
+      """
+        |$version: "2.0"
+        |
+        |namespace smithy4s.example
+        |
+        |use smithy4s.meta#derivedFrom
+        |
+        |structure Source {
+        |  @required
+        |  orderId: String
+        |  @required
+        |  name: String
+        |}
+        |
+        |@derivedFrom([{
+        |  source: Source,
+        |  mappings: {
+        |    id: "orderId"
+        |  }
+        |}])
+        |structure Renamed {
+        |  @required
+        |  id: String
+        |}
+        |""".stripMargin
+
+    val model: Model = TestUtils.loadModel(smithy)
+    val contents: Iterable[String] = generateScalaCode(model).values
+
+    val hasRenamedField: Boolean = contents.exists((content: String) =>
+      content.contains("id = source.orderId")
+    )
+    assert(hasRenamedField, "Should generate id = source.orderId")
+  }
+
+  test("derived constructor: extra required params") {
+    val smithy: String =
+      """
+        |$version: "2.0"
+        |
+        |namespace smithy4s.example
+        |
+        |use smithy4s.meta#derivedFrom
+        |
+        |structure Source {
+        |  @required
+        |  name: String
+        |}
+        |
+        |@derivedFrom([{
+        |  source: Source,
+        |  mappings: {
+        |    name: "name"
+        |  }
+        |}])
+        |structure WithExtra {
+        |  @required
+        |  name: String
+        |  @required
+        |  rating: Integer
+        |}
+        |""".stripMargin
+
+    val model: Model = TestUtils.loadModel(smithy)
+    val contents: Iterable[String] = generateScalaCode(model).values
+
+    val hasExtraParam: Boolean = contents.exists((content: String) =>
+      content.contains("def fromSource(source: Source") &&
+      content.contains("rating: Int")
+    )
+    assert(hasExtraParam, "Should include rating as extra parameter")
+  }
+
+  test("derived constructor: optional unmapped field excluded") {
+    val smithy: String =
+      """
+        |$version: "2.0"
+        |
+        |namespace smithy4s.example
+        |
+        |use smithy4s.meta#derivedFrom
+        |
+        |structure Source {
+        |  @required
+        |  name: String
+        |}
+        |
+        |@derivedFrom([{
+        |  source: Source,
+        |  mappings: {
+        |    name: "name"
+        |  }
+        |}])
+        |structure WithOptional {
+        |  @required
+        |  name: String
+        |  notes: String
+        |}
+        |""".stripMargin
+
+    val model: Model = TestUtils.loadModel(smithy)
+    val contents: Iterable[String] = generateScalaCode(model).values
+
+    val hasConstructor: Boolean = contents.exists((content: String) =>
+      content.contains("def fromSource(source: Source): WithOptional")
+    )
+    assert(hasConstructor, "Should generate fromSource constructor")
+
+    val constructorLineHasNoNotes: Boolean = contents.exists((content: String) =>
+      content.linesIterator.exists((line: String) =>
+        line.contains("def fromSource") && !line.contains("notes")
+      )
+    )
+    assert(constructorLineHasNoNotes, "fromSource signature should not include optional notes")
+  }
+
+  test("derived constructor: list wildcard projection") {
+    val smithy: String =
+      """
+        |$version: "2.0"
+        |
+        |namespace smithy4s.example
+        |
+        |use smithy4s.meta#derivedFrom
+        |
+        |structure Item {
+        |  @required
+        |  name: String
+        |  @required
+        |  price: Float
+        |}
+        |
+        |list ItemList {
+        |  member: Item
+        |}
+        |
+        |structure Order {
+        |  @required
+        |  items: ItemList
+        |}
+        |
+        |list StringList {
+        |  member: String
+        |}
+        |
+        |@derivedFrom([{
+        |  source: Order,
+        |  mappings: {
+        |    names: "items[*].name"
+        |  }
+        |}])
+        |structure ItemNames {
+        |  @required
+        |  names: StringList
+        |}
+        |""".stripMargin
+
+    val model: Model = TestUtils.loadModel(smithy)
+    val contents: Iterable[String] = generateScalaCode(model).values
+
+    val hasMapProjection: Boolean = contents.exists((content: String) =>
+      content.contains("order.items.map(_.name)")
+    )
+    assert(hasMapProjection, "Should generate order.items.map(_.name)")
+  }
+
+  test("derived constructor: filter expression") {
+    val smithy: String =
+      """
+        |$version: "2.0"
+        |
+        |namespace smithy4s.example
+        |
+        |use smithy4s.meta#derivedFrom
+        |
+        |structure Item {
+        |  @required
+        |  status: String
+        |}
+        |
+        |structure Order {
+        |  @required
+        |  items: ItemList
+        |}
+        |
+        |list ItemList {
+        |  member: Item
+        |}
+        |
+        |@derivedFrom([{
+        |  source: Order,
+        |  mappings: {
+        |    activeItems: "items[?status == 'active']"
+        |  }
+        |}])
+        |structure ActiveOrder {
+        |  @required
+        |  activeItems: ItemList
+        |}
+        |""".stripMargin
+
+    val model: Model = TestUtils.loadModel(smithy)
+    val contents: Iterable[String] = generateScalaCode(model).values
+
+    val hasFilter: Boolean = contents.exists((content: String) =>
+      content.contains("order.items.filter(_.status == \"active\")")
+    )
+    assert(hasFilter, "Should generate order.items.filter(_.status == \"active\")")
+  }
+
+  test("derived constructor: filter then project") {
+    val smithy: String =
+      """
+        |$version: "2.0"
+        |
+        |namespace smithy4s.example
+        |
+        |use smithy4s.meta#derivedFrom
+        |
+        |structure Item {
+        |  @required
+        |  status: String
+        |  @required
+        |  name: String
+        |}
+        |
+        |structure Order {
+        |  @required
+        |  items: ItemList
+        |}
+        |
+        |list ItemList {
+        |  member: Item
+        |}
+        |
+        |list StringList {
+        |  member: String
+        |}
+        |
+        |@derivedFrom([{
+        |  source: Order,
+        |  mappings: {
+        |    activeNames: "items[?status == 'active'][*].name"
+        |  }
+        |}])
+        |structure ActiveNames {
+        |  @required
+        |  activeNames: StringList
+        |}
+        |""".stripMargin
+
+    val model: Model = TestUtils.loadModel(smithy)
+    val contents: Iterable[String] = generateScalaCode(model).values
+
+    val hasFilterThenProject: Boolean = contents.exists((content: String) =>
+      content.contains("order.items.filter(_.status == \"active\").map(_.name)")
+    )
+    assert(
+      hasFilterThenProject,
+      "Should generate order.items.filter(_.status == \"active\").map(_.name)"
+    )
+  }
+
+  test("derived constructor: filter compound predicate") {
+    val smithy: String =
+      """
+        |$version: "2.0"
+        |
+        |namespace smithy4s.example
+        |
+        |use smithy4s.meta#derivedFrom
+        |
+        |structure Item {
+        |  @required
+        |  status: String
+        |  @required
+        |  quantity: Integer
+        |}
+        |
+        |structure Order {
+        |  @required
+        |  items: ItemList
+        |}
+        |
+        |list ItemList {
+        |  member: Item
+        |}
+        |
+        |@derivedFrom([{
+        |  source: Order,
+        |  mappings: {
+        |    filteredItems: "items[?(status == 'active' && quantity > `3`) || status == 'pending']"
+        |  }
+        |}])
+        |structure FilteredOrder {
+        |  @required
+        |  filteredItems: ItemList
+        |}
+        |""".stripMargin
+
+    val model: Model = TestUtils.loadModel(smithy)
+    val contents: Iterable[String] = generateScalaCode(model).values
+
+    val hasCompoundFilter: Boolean = contents.exists { (content: String) =>
+      val normalized: String = content.replaceAll("\\s+", " ")
+      normalized.contains("order.items.filter(") &&
+      normalized.contains("status == \"active\"") &&
+      normalized.contains("quantity > 3") &&
+      normalized.contains("status == \"pending\"") &&
+      normalized.contains("&&") &&
+      normalized.contains("||")
+    }
+    assert(
+      hasCompoundFilter,
+      "Should generate order.items.filter((_.status == \"active\" && _.quantity > 3) || _.status == \"pending\")"
+    )
+  }
+
+  test("derived constructor: length and sum functions") {
+    val smithy: String =
+      """
+        |$version: "2.0"
+        |
+        |namespace smithy4s.example
+        |
+        |use smithy4s.meta#derivedFrom
+        |
+        |structure Item {
+        |  @required
+        |  price: Integer
+        |}
+        |
+        |list ItemList {
+        |  member: Item
+        |}
+        |
+        |structure Order {
+        |  @required
+        |  items: ItemList
+        |}
+        |
+        |structure Summary {
+        |  @required
+        |  itemCount: Integer
+        |  @required
+        |  totalPrice: Integer
+        |}
+        |
+        |@derivedFrom([{
+        |  source: Order,
+        |  mappings: {
+        |    itemCount: "length(items)",
+        |    totalPrice: "sum(items[*].price)"
+        |  }
+        |}])
+        |structure OrderSummary {
+        |  @required
+        |  itemCount: Integer
+        |  @required
+        |  totalPrice: Integer
+        |}
+        |""".stripMargin
+
+    val model: Model = TestUtils.loadModel(smithy)
+    val contents: Iterable[String] = generateScalaCode(model).values
+
+    val hasLength: Boolean = contents.exists((content: String) =>
+      content.contains("order.items.size")
+    )
+    val hasSum: Boolean = contents.exists((content: String) =>
+      content.contains("order.items.map(_.price).sum")
+    )
+    assert(hasLength, "Should generate order.items.size")
+    assert(hasSum, "Should generate order.items.map(_.price).sum")
+  }
+
+  test("derived constructor: sort_by with expression reference") {
+    val smithy: String =
+      """
+        |$version: "2.0"
+        |
+        |namespace smithy4s.example
+        |
+        |use smithy4s.meta#derivedFrom
+        |
+        |structure Item {
+        |  @required
+        |  price: Integer
+        |}
+        |
+        |list ItemList {
+        |  member: Item
+        |}
+        |
+        |structure Order {
+        |  @required
+        |  items: ItemList
+        |}
+        |
+        |@derivedFrom([{
+        |  source: Order,
+        |  mappings: {
+        |    sortedItems: "sort_by(items, &price)"
+        |  }
+        |}])
+        |structure SortedOrder {
+        |  @required
+        |  sortedItems: ItemList
+        |}
+        |""".stripMargin
+
+    val model: Model = TestUtils.loadModel(smithy)
+    val contents: Iterable[String] = generateScalaCode(model).values
+
+    val hasSortBy: Boolean = contents.exists((content: String) =>
+      content.contains("order.items.sortBy(x => x.price)")
+    )
+    assert(hasSortBy, "Should generate order.items.sortBy(x => x.price)")
+  }
+
+  test("derived constructor: join function") {
+    val smithy: String =
+      """
+        |$version: "2.0"
+        |
+        |namespace smithy4s.example
+        |
+        |use smithy4s.meta#derivedFrom
+        |
+        |list StringList {
+        |  member: String
+        |}
+        |
+        |structure Order {
+        |  @required
+        |  tags: StringList
+        |}
+        |
+        |@derivedFrom([{
+        |  source: Order,
+        |  mappings: {
+        |    tagString: "join(',', tags)"
+        |  }
+        |}])
+        |structure TagSummary {
+        |  @required
+        |  tagString: String
+        |}
+        |""".stripMargin
+
+    val model: Model = TestUtils.loadModel(smithy)
+    val contents: Iterable[String] = generateScalaCode(model).values
+
+    val hasJoin: Boolean = contents.exists((content: String) =>
+      content.contains("order.tags.mkString(\",\")")
+    )
+    assert(hasJoin, "Should generate order.tags.mkString(\",\")")
+  }
+
+  test("derived constructor: pipe with index") {
+    val smithy: String =
+      """
+        |$version: "2.0"
+        |
+        |namespace smithy4s.example
+        |
+        |use smithy4s.meta#derivedFrom
+        |
+        |structure Item {
+        |  @required
+        |  name: String
+        |}
+        |
+        |list ItemList {
+        |  member: Item
+        |}
+        |
+        |structure Order {
+        |  @required
+        |  items: ItemList
+        |}
+        |
+        |structure FirstItemName {
+        |  @required
+        |  name: String
+        |}
+        |
+        |@derivedFrom([{
+        |  source: Order,
+        |  mappings: {
+        |    name: "items[*].name | [0]"
+        |  }
+        |}])
+        |structure FirstItemNameDerived {
+        |  @required
+        |  name: String
+        |}
+        |""".stripMargin
+
+    val model: Model = TestUtils.loadModel(smithy)
+    val contents: Iterable[String] = generateScalaCode(model).values
+
+    val hasPipe: Boolean = contents.exists { (content: String) =>
+      content.contains("val _pipe0 = order.items.map(_.name)") &&
+      content.contains("_pipe0(0)")
+    }
+    assert(hasPipe, "Should generate intermediate val for pipe and apply index")
+  }
+
+  test("derived constructor: pipe with function") {
+    val smithy: String =
+      """
+        |$version: "2.0"
+        |
+        |namespace smithy4s.example
+        |
+        |use smithy4s.meta#derivedFrom
+        |
+        |structure Item {
+        |  @required
+        |  active: Boolean
+        |}
+        |
+        |list ItemList {
+        |  member: Item
+        |}
+        |
+        |structure Order {
+        |  @required
+        |  items: ItemList
+        |}
+        |
+        |structure ActiveCount {
+        |  @required
+        |  count: Integer
+        |}
+        |
+        |@derivedFrom([{
+        |  source: Order,
+        |  mappings: {
+        |    count: "items[?active] | length(@)"
+        |  }
+        |}])
+        |structure ActiveCountDerived {
+        |  @required
+        |  count: Integer
+        |}
+        |""".stripMargin
+
+    val model: Model = TestUtils.loadModel(smithy)
+    val contents: Iterable[String] = generateScalaCode(model).values
+
+    val hasPipe: Boolean = contents.exists { (content: String) =>
+      content.contains("val _pipe0 = order.items.filter(_.active)") &&
+      content.contains("_pipe0.size")
+    }
+    assert(hasPipe, "Should generate intermediate val and apply length")
+  }
+
+  test("derived constructor: nested wildcard projection") {
+    val smithy: String =
+      """
+        |$version: "2.0"
+        |
+        |namespace smithy4s.example
+        |
+        |use smithy4s.meta#derivedFrom
+        |
+        |structure Details {
+        |  @required
+        |  category: String
+        |}
+        |
+        |structure Item {
+        |  @required
+        |  details: Details
+        |}
+        |
+        |list ItemList {
+        |  member: Item
+        |}
+        |
+        |structure Order {
+        |  @required
+        |  items: ItemList
+        |}
+        |
+        |list StringList {
+        |  member: String
+        |}
+        |
+        |@derivedFrom([{
+        |  source: Order,
+        |  mappings: {
+        |    categories: "items[*].details.category"
+        |  }
+        |}])
+        |structure ItemCategories {
+        |  @required
+        |  categories: StringList
+        |}
+        |""".stripMargin
+
+    val model: Model = TestUtils.loadModel(smithy)
+    val contents: Iterable[String] = generateScalaCode(model).values
+
+    val hasNestedProjection: Boolean = contents.exists((content: String) =>
+      content.contains("order.items.map(_.details.category)")
+    )
+    assert(hasNestedProjection, "Should generate order.items.map(_.details.category)")
+  }
+
+  test("derived constructor: custom parameter name via as") {
+    val smithy: String =
+      """
+        |$version: "2.0"
+        |
+        |namespace smithy4s.example
+        |
+        |use smithy4s.meta#derivedFrom
+        |
+        |structure Source {
+        |  @required
+        |  name: String
+        |}
+        |
+        |@derivedFrom([{
+        |  source: Source,
+        |  as: "s",
+        |  mappings: {
+        |    name: "name"
+        |  }
+        |}])
+        |structure CustomParam {
+        |  @required
+        |  name: String
+        |}
+        |""".stripMargin
+
+    val model: Model = TestUtils.loadModel(smithy)
+    val contents: Iterable[String] = generateScalaCode(model).values
+
+    val hasCustomParam: Boolean = contents.exists((content: String) =>
+      content.contains("def fromSource(s: Source") &&
+      content.contains("s.name")
+    )
+    assert(hasCustomParam, "Should use custom parameter name 's'")
+  }
+
+  test("derived constructor: multi-source derivation") {
+    val smithy: String =
+      """
+        |$version: "2.0"
+        |
+        |namespace smithy4s.example
+        |
+        |use smithy4s.meta#derivedFrom
+        |
+        |structure Order {
+        |  @required
+        |  orderId: String
+        |}
+        |
+        |structure Customer {
+        |  @required
+        |  email: String
+        |}
+        |
+        |@derivedFrom([
+        |  {
+        |    source: Order,
+        |    as: "order",
+        |    mappings: {
+        |      id: "orderId"
+        |    }
+        |  },
+        |  {
+        |    source: Customer,
+        |    as: "customer",
+        |    mappings: {
+        |      email: "email"
+        |    }
+        |  }
+        |])
+        |structure OrderWithEmail {
+        |  @required
+        |  id: String
+        |  @required
+        |  email: String
+        |}
+        |""".stripMargin
+
+    val model: Model = TestUtils.loadModel(smithy)
+    val contents: Iterable[String] = generateScalaCode(model).values
+
+    val hasCombinedConstructor: Boolean = contents.exists((content: String) =>
+      content.contains("def fromOrderAndCustomer(order: Order") &&
+      content.contains("customer: Customer")
+    )
+    assert(hasCombinedConstructor, "Should generate combined fromOrderAndCustomer constructor")
+
+    val hasOrderField: Boolean = contents.exists((content: String) =>
+      content.contains("order.orderId")
+    )
+    assert(hasOrderField, "Should access order.orderId")
+
+    val hasCustomerField: Boolean = contents.exists((content: String) =>
+      content.contains("customer.email")
+    )
+    assert(hasCustomerField, "Should access customer.email")
+  }
+
+  test("derived constructor: optional member generates map chain") {
+    val smithy: String =
+      """
+        |$version: "2.0"
+        |
+        |namespace smithy4s.example
+        |
+        |use smithy4s.meta#derivedFrom
+        |
+        |structure Address {
+        |  @required
+        |  city: String
+        |}
+        |
+        |structure Person {
+        |  @required
+        |  name: String
+        |  address: Address
+        |}
+        |
+        |@derivedFrom([{
+        |  source: Person,
+        |  mappings: {
+        |    city: "address.city"
+        |  }
+        |}])
+        |structure PersonCity {
+        |  city: String
+        |}
+        |""".stripMargin
+
+    val model: Model = TestUtils.loadModel(smithy)
+    val contents: Iterable[String] = generateScalaCode(model).values
+
+    val hasMapChain: Boolean = contents.exists((content: String) =>
+      content.contains("person.address.map(_.city)")
+    )
+    assert(hasMapChain, "Should generate person.address.map(_.city) for optional address")
+  }
+
+  test("derived constructor: missing field expression is dropped") {
+    val smithy: String =
+      """
+        |$version: "2.0"
+        |
+        |namespace smithy4s.example
+        |
+        |use smithy4s.meta#derivedFrom
+        |
+        |structure Source {
+        |  @required
+        |  name: String
+        |}
+        |
+        |@derivedFrom([{
+        |  source: Source,
+        |  mappings: {
+        |    value: "nonExistent"
+        |  }
+        |}])
+        |structure BadField {
+        |  @required
+        |  value: String
+        |}
+        |""".stripMargin
+
+    val model: Model = TestUtils.loadModel(smithy)
+    val contents: Iterable[String] = generateScalaCode(model).values
+
+    val hasNoConstructor: Boolean = !contents.exists((content: String) =>
+      content.contains("def fromSource")
+    )
+    assert(hasNoConstructor, "Should not generate constructor when expression references non-existent field")
+  }
+
+  test("derived constructor: wildcard on non-list is dropped") {
+    val smithy: String =
+      """
+        |$version: "2.0"
+        |
+        |namespace smithy4s.example
+        |
+        |use smithy4s.meta#derivedFrom
+        |
+        |structure Inner {
+        |  @required
+        |  value: String
+        |}
+        |
+        |structure Source {
+        |  @required
+        |  inner: Inner
+        |}
+        |
+        |list StringList {
+        |  member: String
+        |}
+        |
+        |@derivedFrom([{
+        |  source: Source,
+        |  mappings: {
+        |    values: "inner[*].value"
+        |  }
+        |}])
+        |structure BadWildcard {
+        |  @required
+        |  values: StringList
+        |}
+        |""".stripMargin
+
+    val model: Model = TestUtils.loadModel(smithy)
+    val contents: Iterable[String] = generateScalaCode(model).values
+
+    val hasNoConstructor: Boolean = !contents.exists((content: String) =>
+      content.contains("def fromSource")
+    )
+    assert(hasNoConstructor, "Should not generate constructor when [*] applied to non-list")
+  }
+
+  test("derived constructor: flatten on non-nested-list is dropped") {
+    val smithy: String =
+      """
+        |$version: "2.0"
+        |
+        |namespace smithy4s.example
+        |
+        |use smithy4s.meta#derivedFrom
+        |
+        |list StringList {
+        |  member: String
+        |}
+        |
+        |structure Source {
+        |  @required
+        |  items: StringList
+        |}
+        |
+        |@derivedFrom([{
+        |  source: Source,
+        |  mappings: {
+        |    flat: "items[]"
+        |  }
+        |}])
+        |structure BadFlatten {
+        |  @required
+        |  flat: StringList
+        |}
+        |""".stripMargin
+
+    val model: Model = TestUtils.loadModel(smithy)
+    val contents: Iterable[String] = generateScalaCode(model).values
+
+    val hasNoConstructor: Boolean = !contents.exists((content: String) =>
+      content.contains("def fromSource")
+    )
+    assert(hasNoConstructor, "Should not generate constructor when [] applied to non-nested list")
+  }
+
+  test("derived constructor: flatten nested list") {
+    val smithy: String =
+      """
+        |$version: "2.0"
+        |
+        |namespace smithy4s.example
+        |
+        |use smithy4s.meta#derivedFrom
+        |
+        |list StringList {
+        |  member: String
+        |}
+        |
+        |list NestedList {
+        |  member: StringList
+        |}
+        |
+        |structure Source {
+        |  @required
+        |  nested: NestedList
+        |}
+        |
+        |@derivedFrom([{
+        |  source: Source,
+        |  mappings: {
+        |    flat: "nested[]"
+        |  }
+        |}])
+        |structure Flattened {
+        |  @required
+        |  flat: StringList
+        |}
+        |""".stripMargin
+
+    val model: Model = TestUtils.loadModel(smithy)
+    val contents: Iterable[String] = generateScalaCode(model).values
+
+    val hasFlatten: Boolean = contents.exists((content: String) =>
+      content.contains("source.nested.flatten")
+    )
+    assert(hasFlatten, "Should generate source.nested.flatten")
+  }
+
+  test("derived constructor: type mismatch is dropped") {
+    val smithy: String =
+      """
+        |$version: "2.0"
+        |
+        |namespace smithy4s.example
+        |
+        |use smithy4s.meta#derivedFrom
+        |
+        |structure Source {
+        |  @required
+        |  orderId: String
+        |}
+        |
+        |@derivedFrom([{
+        |  source: Source,
+        |  mappings: {
+        |    count: "orderId"
+        |  }
+        |}])
+        |structure TypeMismatch {
+        |  @required
+        |  count: Integer
+        |}
+        |""".stripMargin
+
+    val model: Model = TestUtils.loadModel(smithy)
+    val contents: Iterable[String] = generateScalaCode(model).values
+
+    val hasNoConstructor: Boolean = !contents.exists((content: String) =>
+      content.contains("def fromSource")
+    )
+    assert(hasNoConstructor, "Should not generate constructor when expression type doesn't match target field type")
+  }
+
+  test("derived constructor: nested optional chain generates correct map/flatMap") {
+    val smithy: String =
+      """
+        |$version: "2.0"
+        |
+        |namespace smithy4s.example
+        |
+        |use smithy4s.meta#derivedFrom
+        |
+        |structure Inner {
+        |  @required
+        |  value: String
+        |}
+        |
+        |structure Middle {
+        |  inner: Inner
+        |}
+        |
+        |structure Outer {
+        |  middle: Middle
+        |}
+        |
+        |@derivedFrom([{
+        |  source: Outer,
+        |  mappings: {
+        |    value: "middle.inner.value"
+        |  }
+        |}])
+        |structure DeepOptional {
+        |  value: String
+        |}
+        |""".stripMargin
+
+    val model: Model = TestUtils.loadModel(smithy)
+    val contents: Iterable[String] = generateScalaCode(model).values
+
+    val hasCorrectChain: Boolean = contents.exists((content: String) =>
+      content.contains("outer.middle.flatMap(_.inner.map(_.value))")
+    )
+    assert(hasCorrectChain, "Should generate outer.middle.flatMap(_.inner.map(_.value)) for nested optional chain")
+  }
+
+  test("derived constructor: optional source with wildcard projection") {
+    val smithy: String =
+      """
+        |$version: "2.0"
+        |
+        |namespace smithy4s.example
+        |
+        |use smithy4s.meta#derivedFrom
+        |
+        |structure Item {
+        |  @required
+        |  name: String
+        |}
+        |
+        |list ItemList {
+        |  member: Item
+        |}
+        |
+        |list StringList {
+        |  member: String
+        |}
+        |
+        |structure Source {
+        |  items: ItemList
+        |}
+        |
+        |@derivedFrom([{
+        |  source: Source,
+        |  mappings: {
+        |    names: "items[*].name"
+        |  }
+        |}])
+        |structure OptionalProjection {
+        |  names: StringList
+        |}
+        |""".stripMargin
+
+    val model: Model = TestUtils.loadModel(smithy)
+    val contents: Iterable[String] = generateScalaCode(model).values
+
+    val hasCorrectProjection: Boolean = contents.exists((content: String) =>
+      content.contains("source.items.map(_.map(_.name))")
+    )
+    assert(hasCorrectProjection, "Should generate source.items.map(_.map(_.name)) when source list is optional")
+  }
+
+  test("derived constructor: optional source with flatten") {
+    val smithy: String =
+      """
+        |$version: "2.0"
+        |
+        |namespace smithy4s.example
+        |
+        |use smithy4s.meta#derivedFrom
+        |
+        |list StringList {
+        |  member: String
+        |}
+        |
+        |list NestedList {
+        |  member: StringList
+        |}
+        |
+        |structure Source {
+        |  nested: NestedList
+        |}
+        |
+        |@derivedFrom([{
+        |  source: Source,
+        |  mappings: {
+        |    flat: "nested[]"
+        |  }
+        |}])
+        |structure OptionalFlatten {
+        |  flat: StringList
+        |}
+        |""".stripMargin
+
+    val model: Model = TestUtils.loadModel(smithy)
+    val contents: Iterable[String] = generateScalaCode(model).values
+
+    val hasCorrectFlatten: Boolean = contents.exists((content: String) =>
+      content.contains("source.nested.map(_.flatten)")
+    )
+    assert(hasCorrectFlatten, "Should generate source.nested.map(_.flatten) when source list is optional")
+  }
+
+  test("derived constructor: optional expression to required target is dropped") {
+    val smithy: String =
+      """
+        |$version: "2.0"
+        |
+        |namespace smithy4s.example
+        |
+        |use smithy4s.meta#derivedFrom
+        |
+        |structure Address {
+        |  @required
+        |  city: String
+        |}
+        |
+        |structure Person {
+        |  @required
+        |  name: String
+        |  address: Address
+        |}
+        |
+        |@derivedFrom([{
+        |  source: Person,
+        |  mappings: {
+        |    city: "address.city"
+        |  }
+        |}])
+        |structure RequiredFromOptional {
+        |  @required
+        |  city: String
+        |}
+        |""".stripMargin
+
+    val model: Model = TestUtils.loadModel(smithy)
+    val contents: Iterable[String] = generateScalaCode(model).values
+
+    val hasNoConstructor: Boolean = !contents.exists((content: String) =>
+      content.contains("def fromPerson")
+    )
+    assert(hasNoConstructor, "Should not generate constructor when optional expression maps to required target field")
   }
 }

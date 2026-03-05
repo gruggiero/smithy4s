@@ -114,6 +114,511 @@ private[codegen] class SmithyToIR(
     }
   }
 
+  private def literalTypeCompatibleWithShape(
+      literalType: LiteralType,
+      targetShape: Shape
+  ): Boolean = {
+    val targetKind: ComparisonKind =
+      toComparisonKind(PredicateValueType.ShapeValue(targetShape))
+    literalType match {
+      case LiteralType.StringLiteralType =>
+        targetKind == ComparisonKind.StringKind
+      case LiteralType.NumberLiteralType =>
+        targetKind == ComparisonKind.NumericKind
+      case LiteralType.BooleanLiteralType =>
+        targetKind == ComparisonKind.BooleanKind
+    }
+  }
+
+  private def shapeForPrimitiveType(
+      shapeType: ShapeType
+  ): Option[Shape] = {
+    val shapeId: ShapeId = shapeType match {
+      case ShapeType.BOOLEAN => ShapeId.from("smithy.api#Boolean")
+      case ShapeType.STRING  => ShapeId.from("smithy.api#String")
+      case ShapeType.INTEGER => ShapeId.from("smithy.api#Integer")
+      case ShapeType.DOUBLE  => ShapeId.from("smithy.api#Double")
+      case ShapeType.LONG    => ShapeId.from("smithy.api#Long")
+      case ShapeType.FLOAT   => ShapeId.from("smithy.api#Float")
+      case ShapeType.SHORT   => ShapeId.from("smithy.api#Short")
+      case ShapeType.BYTE    => ShapeId.from("smithy.api#Byte")
+      case ShapeType.BIG_DECIMAL => ShapeId.from("smithy.api#BigDecimal")
+      case ShapeType.BIG_INTEGER => ShapeId.from("smithy.api#BigInteger")
+      case _ => ShapeId.from("smithy.api#String")
+    }
+    model.getShape(shapeId).asScala
+  }
+
+  private def shapeForLiteralType(
+      literalType: LiteralType
+  ): Option[Shape] = literalType match {
+    case LiteralType.StringLiteralType =>
+      shapeForPrimitiveType(ShapeType.STRING)
+    case LiteralType.NumberLiteralType =>
+      shapeForPrimitiveType(ShapeType.DOUBLE)
+    case LiteralType.BooleanLiteralType =>
+      shapeForPrimitiveType(ShapeType.BOOLEAN)
+  }
+
+  private def buildListShape(memberTarget: ShapeId): ListShape = {
+    val listId: ShapeId =
+      ShapeId.fromParts(
+        "smithy4s.codegen",
+        s"DerivedExprListOf${memberTarget.getName()}"
+      )
+    val memberId: ShapeId =
+      ShapeId.fromParts(listId.getNamespace(), listId.getName(), "member")
+    ListShape
+      .builder()
+      .id(listId)
+      .member(
+        MemberShape
+          .builder()
+          .id(memberId)
+          .target(memberTarget)
+          .build()
+      )
+      .build()
+  }
+
+  private def resolveExprValueType(
+      expr: DerivedExpr,
+      contextStructure: Option[StructureShape],
+      currentShape: Option[Shape],
+      exprString: String
+  ): Either[String, FunctionValueType] = expr match {
+    case DerivedExpr.Identifier(_, _) | DerivedExpr.SubExpr(_, _) =>
+      contextStructure match {
+        case None =>
+          val exprName: String = exprToString(expr)
+          Left(
+            s"expression '$exprString': function argument '$exprName' requires a structure element type"
+          )
+        case Some(struct: StructureShape) =>
+          resolveExprTargetShape(expr, struct) match {
+            case Some(target: Shape) =>
+              Right(FunctionValueType.ShapeValue(target))
+            case None =>
+              val exprName: String = exprToString(expr)
+              Left(
+                s"expression '$exprString': function argument '$exprName' cannot resolve its type"
+              )
+          }
+      }
+    case DerivedExpr.Current =>
+      currentShape match {
+        case Some(shape: Shape) =>
+          Right(FunctionValueType.ShapeValue(shape))
+        case None =>
+          contextStructure match {
+            case Some(struct: StructureShape) =>
+              Right(FunctionValueType.ShapeValue(struct))
+            case None =>
+              Left(
+                s"expression '$exprString': '@' cannot be resolved without a context shape"
+              )
+          }
+      }
+    case DerivedExpr.Literal(literal: LiteralExpr) =>
+      Right(FunctionValueType.LiteralValue(literalType(literal)))
+    case DerivedExpr.FunctionCall(name: String, args: List[ExprArg]) =>
+      resolveFunctionCallValueType(
+        name,
+        args,
+        contextStructure,
+        currentShape,
+        exprString
+      )
+    case _ =>
+      resolveExprTargetShapeWithContext(expr, contextStructure, currentShape) match {
+        case Some(target: Shape) =>
+          Right(FunctionValueType.ShapeValue(target))
+        case None =>
+          val exprName: String = exprToString(expr)
+          Left(
+            s"expression '$exprString': function argument '$exprName' cannot resolve its type"
+          )
+      }
+  }
+
+  private def resolveListElementShape(
+      expr: DerivedExpr,
+      contextStructure: Option[StructureShape],
+      currentShape: Option[Shape],
+      exprString: String
+  ): Either[String, Shape] = {
+    resolveExprValueType(expr, contextStructure, currentShape, exprString)
+      .flatMap {
+        case FunctionValueType.ShapeValue(shape: Shape) =>
+          shape.asListShape().asScala match {
+            case None =>
+              val exprName: String = exprToString(expr)
+              Left(
+                s"expression '$exprString': function argument '$exprName' must be a list"
+              )
+            case Some(listShape: ListShape) =>
+              model.getShape(listShape.getMember().getTarget()).asScala match {
+                case None =>
+                  val exprName: String = exprToString(expr)
+                  Left(
+                    s"expression '$exprString': cannot resolve list member type for '$exprName'"
+                  )
+                case Some(memberShape: Shape) =>
+                  Right(memberShape)
+              }
+          }
+        case FunctionValueType.LiteralValue(_) =>
+          val exprName: String = exprToString(expr)
+          Left(
+            s"expression '$exprString': function argument '$exprName' must be a list"
+          )
+      }
+  }
+
+  private def matchesFunctionArgType(
+      valueType: FunctionValueType,
+      expected: DerivedExprFunctionRegistry.FunctionArgType
+  ): Boolean = {
+    val result: Boolean = expected match {
+      case DerivedExprFunctionRegistry.FunctionArgType.AnyType =>
+        true
+      case DerivedExprFunctionRegistry.FunctionArgType.StringType =>
+        valueType match {
+          case FunctionValueType.ShapeValue(shape: Shape) =>
+            shape.getType() == ShapeType.STRING
+          case FunctionValueType.LiteralValue(LiteralType.StringLiteralType) =>
+            true
+          case _ => false
+        }
+      case DerivedExprFunctionRegistry.FunctionArgType.BooleanType =>
+        valueType match {
+          case FunctionValueType.ShapeValue(shape: Shape) =>
+            shape.getType() == ShapeType.BOOLEAN
+          case FunctionValueType.LiteralValue(LiteralType.BooleanLiteralType) =>
+            true
+          case _ => false
+        }
+      case DerivedExprFunctionRegistry.FunctionArgType.NumberType =>
+        valueType match {
+          case FunctionValueType.ShapeValue(shape: Shape) =>
+            isNumericShape(shape)
+          case FunctionValueType.LiteralValue(LiteralType.NumberLiteralType) =>
+            true
+          case _ => false
+        }
+      case DerivedExprFunctionRegistry.FunctionArgType.ComparableType =>
+        valueType match {
+          case FunctionValueType.ShapeValue(shape: Shape) =>
+            isNumericShape(shape) || shape.getType() == ShapeType.STRING
+          case FunctionValueType.LiteralValue(LiteralType.NumberLiteralType) =>
+            true
+          case FunctionValueType.LiteralValue(LiteralType.StringLiteralType) =>
+            true
+          case _ => false
+        }
+      case DerivedExprFunctionRegistry.FunctionArgType.ListType(member) =>
+        valueType match {
+          case FunctionValueType.ShapeValue(shape: Shape) =>
+            shape.asListShape().asScala match {
+              case None => false
+              case Some(listShape: ListShape) =>
+                val memberShapeOpt: Option[Shape] =
+                  model.getShape(listShape.getMember().getTarget()).asScala
+                memberShapeOpt match {
+                  case None => false
+                  case Some(memberShape: Shape) =>
+                    matchesFunctionArgType(
+                      FunctionValueType.ShapeValue(memberShape),
+                      member
+                    )
+                }
+            }
+          case _ => false
+        }
+      case DerivedExprFunctionRegistry.FunctionArgType.MapType(valueTypeExpected) =>
+        valueType match {
+          case FunctionValueType.ShapeValue(shape: Shape) =>
+            shape.asMapShape().asScala match {
+              case None => false
+              case Some(mapShape: MapShape) =>
+                val valueShapeOpt: Option[Shape] =
+                  model.getShape(mapShape.getValue().getTarget()).asScala
+                valueShapeOpt match {
+                  case None => false
+                  case Some(valueShape: Shape) =>
+                    matchesFunctionArgType(
+                      FunctionValueType.ShapeValue(valueShape),
+                      valueTypeExpected
+                    )
+                }
+            }
+          case _ => false
+        }
+      case DerivedExprFunctionRegistry.FunctionArgType.OneOf(types) =>
+        types.exists { tpe: DerivedExprFunctionRegistry.FunctionArgType =>
+          matchesFunctionArgType(valueType, tpe)
+        }
+    }
+    result
+  }
+
+  private def resolveFunctionCallValueType(
+      name: String,
+      args: List[ExprArg],
+      contextStructure: Option[StructureShape],
+      currentShape: Option[Shape],
+      exprString: String
+  ): Either[String, FunctionValueType] = {
+    val signatureOpt: Option[DerivedExprFunctionRegistry.FunctionSignature] =
+      DerivedExprFunctionRegistry.registry.get(name)
+    signatureOpt match {
+      case None =>
+        Left(
+          s"expression '$exprString': unknown function '$name'"
+        )
+      case Some(signature: DerivedExprFunctionRegistry.FunctionSignature) =>
+        val params: List[DerivedExprFunctionRegistry.FunctionParam] =
+          signature.params
+        if (args.length != params.length)
+          Left(
+            s"expression '$exprString': function '$name' expects ${params.length} arguments but got ${args.length}"
+          )
+        else {
+          val resolved: Either[String, List[FunctionValueType]] =
+            args.zip(params).foldLeft(
+              Right(List.empty[FunctionValueType]): Either[
+                String,
+                List[FunctionValueType]
+              ]
+            ) {
+              case (
+                    acc: Either[String, List[FunctionValueType]],
+                    (arg: ExprArg, param: DerivedExprFunctionRegistry.FunctionParam)
+                  ) =>
+                acc.flatMap { values: List[FunctionValueType] =>
+                  arg match {
+                    case ExprArg.ExprValue(valueExpr: DerivedExpr) =>
+                      if (param.allowsExprRef)
+                        Left(
+                          s"expression '$exprString': function '$name' argument '${param.name}' requires an expression reference"
+                        )
+                      else
+                        resolveExprValueType(
+                          valueExpr,
+                          contextStructure,
+                          currentShape,
+                          exprString
+                        ).flatMap { valueType: FunctionValueType =>
+                          if (matchesFunctionArgType(valueType, param.argType))
+                            Right(values :+ valueType)
+                          else
+                            Left(
+                              s"expression '$exprString': function '$name' argument '${param.name}' has incompatible type"
+                            )
+                        }
+                    case ExprArg.ExprRef(refExpr: DerivedExpr) =>
+                      if (!param.allowsExprRef)
+                        Left(
+                          s"expression '$exprString': function '$name' argument '${param.name}' does not accept expression references"
+                        )
+                      else {
+                        val sourceIndexOpt: Option[Int] =
+                          param.exprRefSourceIndex
+                        val sourceArgExprOpt: Option[DerivedExpr] =
+                          sourceIndexOpt.flatMap { sourceIndex: Int =>
+                            args.lift(sourceIndex).flatMap {
+                              case ExprArg.ExprValue(sourceExpr: DerivedExpr) =>
+                                Some(sourceExpr)
+                              case _ => None
+                            }
+                          }
+                        sourceArgExprOpt match {
+                          case None =>
+                            Left(
+                              s"expression '$exprString': function '$name' argument '${param.name}' requires a list source"
+                            )
+                          case Some(sourceExpr: DerivedExpr) =>
+                            resolveListElementShape(
+                              sourceExpr,
+                              contextStructure,
+                              currentShape,
+                              exprString
+                            ).flatMap { elementShape: Shape =>
+                              val elementStructOpt: Option[StructureShape] =
+                                elementShape.asStructureShape().asScala
+                              resolveExprValueType(
+                                refExpr,
+                                elementStructOpt,
+                                Some(elementShape),
+                                exprString
+                              ).flatMap { valueType: FunctionValueType =>
+                                if (matchesFunctionArgType(valueType, param.argType))
+                                  Right(values :+ valueType)
+                                else
+                                  Left(
+                                    s"expression '$exprString': function '$name' argument '${param.name}' has incompatible type"
+                                  )
+                              }
+                            }
+                        }
+                      }
+                  }
+                }
+            }
+          resolved.flatMap { resolvedArgs: List[FunctionValueType] =>
+            val returnType: DerivedExprFunctionRegistry.FunctionReturnType =
+              signature.returnType
+            returnType match {
+              case DerivedExprFunctionRegistry.FunctionReturnType.FixedPrimitive(shapeType) =>
+                shapeForPrimitiveType(shapeType) match {
+                  case Some(shape: Shape) =>
+                    Right(FunctionValueType.ShapeValue(shape))
+                  case None =>
+                    Left(
+                      s"expression '$exprString': function '$name' return type could not be resolved"
+                    )
+                }
+              case DerivedExprFunctionRegistry.FunctionReturnType.SameAsArg(index) =>
+                resolvedArgs.lift(index) match {
+                  case Some(valueType: FunctionValueType) =>
+                    Right(valueType)
+                  case None =>
+                    Left(
+                      s"expression '$exprString': function '$name' return type could not be resolved"
+                    )
+                }
+              case DerivedExprFunctionRegistry.FunctionReturnType.ElementOfList(index) =>
+                args.lift(index) match {
+                  case Some(ExprArg.ExprValue(listExpr: DerivedExpr)) =>
+                    resolveListElementShape(
+                      listExpr,
+                      contextStructure,
+                      currentShape,
+                      exprString
+                    ).map { memberShape: Shape =>
+                      FunctionValueType.ShapeValue(memberShape)
+                    }
+                  case _ =>
+                    Left(
+                      s"expression '$exprString': function '$name' requires a list argument"
+                    )
+                }
+              case DerivedExprFunctionRegistry.FunctionReturnType.ListOfListArg(index) =>
+                args.lift(index) match {
+                  case Some(ExprArg.ExprValue(listExpr: DerivedExpr)) =>
+                    resolveExprValueType(
+                      listExpr,
+                      contextStructure,
+                      currentShape,
+                      exprString
+                    ).flatMap {
+                      case FunctionValueType.ShapeValue(shape: Shape) =>
+                        shape.asListShape().asScala match {
+                          case Some(listShape: ListShape) =>
+                            Right(FunctionValueType.ShapeValue(listShape))
+                          case None =>
+                            Left(
+                              s"expression '$exprString': function '$name' requires a list argument"
+                            )
+                        }
+                      case _ =>
+                        Left(
+                          s"expression '$exprString': function '$name' requires a list argument"
+                        )
+                    }
+                  case _ =>
+                    Left(
+                      s"expression '$exprString': function '$name' requires a list argument"
+                    )
+                }
+              case DerivedExprFunctionRegistry.FunctionReturnType.ListOfMapKeys(index) =>
+                args.lift(index) match {
+                  case Some(ExprArg.ExprValue(mapExpr: DerivedExpr)) =>
+                    resolveExprValueType(
+                      mapExpr,
+                      contextStructure,
+                      currentShape,
+                      exprString
+                    ).flatMap {
+                      case FunctionValueType.ShapeValue(shape: Shape) =>
+                        shape.asMapShape().asScala match {
+                          case Some(mapShape: MapShape) =>
+                            val keyTarget: ShapeId = mapShape.getKey().getTarget()
+                            val listShape: ListShape = buildListShape(keyTarget)
+                            Right(FunctionValueType.ShapeValue(listShape))
+                          case None =>
+                            Left(
+                              s"expression '$exprString': function '$name' requires a map argument"
+                            )
+                        }
+                      case _ =>
+                        Left(
+                          s"expression '$exprString': function '$name' requires a map argument"
+                        )
+                    }
+                  case _ =>
+                    Left(
+                      s"expression '$exprString': function '$name' requires a map argument"
+                    )
+                }
+              case DerivedExprFunctionRegistry.FunctionReturnType.ListOfMapValues(index) =>
+                args.lift(index) match {
+                  case Some(ExprArg.ExprValue(mapExpr: DerivedExpr)) =>
+                    resolveExprValueType(
+                      mapExpr,
+                      contextStructure,
+                      currentShape,
+                      exprString
+                    ).flatMap {
+                      case FunctionValueType.ShapeValue(shape: Shape) =>
+                        shape.asMapShape().asScala match {
+                          case Some(mapShape: MapShape) =>
+                            val valueTarget: ShapeId = mapShape.getValue().getTarget()
+                            val listShape: ListShape = buildListShape(valueTarget)
+                            Right(FunctionValueType.ShapeValue(listShape))
+                          case None =>
+                            Left(
+                              s"expression '$exprString': function '$name' requires a map argument"
+                            )
+                        }
+                      case _ =>
+                        Left(
+                          s"expression '$exprString': function '$name' requires a map argument"
+                        )
+                    }
+                  case _ =>
+                    Left(
+                      s"expression '$exprString': function '$name' requires a map argument"
+                    )
+                }
+              case DerivedExprFunctionRegistry.FunctionReturnType.ListOfExprRef(index) =>
+                resolvedArgs.lift(index) match {
+                  case Some(FunctionValueType.ShapeValue(shape: Shape)) =>
+                    val listShape: ListShape =
+                      buildListShape(shape.getId())
+                    Right(FunctionValueType.ShapeValue(listShape))
+                  case Some(FunctionValueType.LiteralValue(literalType)) =>
+                    shapeForLiteralType(literalType) match {
+                      case Some(shape: Shape) =>
+                        val listShape: ListShape =
+                          buildListShape(shape.getId())
+                        Right(FunctionValueType.ShapeValue(listShape))
+                      case None =>
+                        Left(
+                          s"expression '$exprString': function '$name' return type could not be resolved"
+                        )
+                    }
+                  case _ =>
+                    Left(
+                      s"expression '$exprString': function '$name' return type could not be resolved"
+                    )
+                }
+            }
+          }
+        }
+    }
+  }
+
   private val defaultRenderMode =
     model
       .getMetadata()
@@ -252,6 +757,8 @@ private[codegen] class SmithyToIR(
           .flatMap(_.tpe)
           .toList
         val isMixin = shape.hasTrait(classOf[MixinTrait])
+        val referenceConstructors = extractReferenceConstructors(shape)
+        val derivedConstructors = extractDerivedConstructors(shape, fields)
 
         val p =
           Product(
@@ -261,7 +768,9 @@ private[codegen] class SmithyToIR(
             mixins,
             rec,
             hints,
-            isMixin
+            isMixin,
+            referenceConstructors,
+            derivedConstructors
           ).some
         if (isPartOfAdt(shape)) {
           if (renderAdtMemberStructures) p else None
@@ -1548,5 +2057,1351 @@ private[codegen] class SmithyToIR(
     .appendPattern("EEE, dd MMM yyyy HH:mm:ss z")
     .parseDefaulting(ChronoField.OFFSET_SECONDS, 0)
     .toFormatter(Locale.ENGLISH);
+
+  private def extractReferenceConstructors(
+      structure: StructureShape
+  ): List[ReferenceConstructor] = {
+    val referencesTrait = structure
+      .getAllTraits()
+      .asScala
+      .find(_._1 == ShapeId.from("smithy.api#references"))
+      .map(_._2)
+
+    referencesTrait match {
+      case None => Nil
+      case Some(traitNode) =>
+        val referencesArray = traitNode.toNode().expectArrayNode().asScala.toList
+
+        referencesArray.flatMap { refNode =>
+          val refObject = refNode.expectObjectNode()
+
+          val resourceIdNode = refObject.getMember("resource")
+          resourceIdNode.asScala match {
+            case None => None
+            case Some(node) =>
+              val referencedId = ShapeId.from(node.expectStringNode().getValue())
+              model.getShape(referencedId).asScala.flatMap { referencedShape =>
+                extractStructureReferenceConstructor(
+                  structure,
+                  refObject,
+                  referencedId,
+                  referencedShape
+                )
+              }
+          }
+        }
+    }
+  }
+
+  private def extractStructureReferenceConstructor(
+      structure: StructureShape,
+      refObject: software.amazon.smithy.model.node.ObjectNode,
+      structureId: ShapeId,
+      referencedShape: Shape
+  ): Option[ReferenceConstructor] = {
+    referencedShape.asStructureShape.asScala.map { referencedStructure =>
+      val referenceName: String = structureId.getName()
+      val referencedFieldNames: Map[String, String] =
+        referencedStructure
+          .getAllMembers()
+          .asScala
+          .keys
+          .map { fieldName: String =>
+            fieldName -> fieldName
+          }
+          .toMap
+
+      val fieldMappings: Map[String, String] =
+        refObject.getMember("ids").asScala match {
+          case Some(idsNode) =>
+            idsNode.expectObjectNode().getMembers().asScala.map { case (k, v) =>
+              k.getValue() -> v.expectStringNode().getValue()
+            }.toMap
+          case None =>
+            implicitMappings(
+              structure,
+              referencedFieldNames
+            )
+        }
+
+      val mappedMemberNames: Set[String] = fieldMappings.values.toSet
+      val extraParams: List[Field] = structure.fields.filter { field =>
+        !mappedMemberNames.contains(field.name) &&
+        field.modifier.required &&
+        field.modifier.default.isEmpty
+      }
+
+      val referenceType: Type = Type.Ref(
+        structureId.getNamespace(),
+        structureId.getName()
+      )
+
+      ReferenceConstructor(
+        referenceName,
+        referenceType,
+        fieldMappings,
+        extraParams
+      )
+    }
+  }
+
+  private def implicitMappings(
+      structure: StructureShape,
+      sourceFieldNames: Map[String, String]
+  ): Map[String, String] = {
+    val structureMemberNames: Set[String] = structure.getAllMembers().asScala.keys.toSet
+    sourceFieldNames.filter { case (fieldName, _) =>
+      structureMemberNames.contains(fieldName)
+    }
+  }
+
+  private val derivedFromTraitId: ShapeId =
+    ShapeId.from("smithy4s.meta#derivedFrom")
+
+  private def extractDerivedConstructors(
+      structure: StructureShape,
+      targetFields: List[Field]
+  ): List[DerivedConstructor] = {
+    val derivedFromTrait: Option[Trait] = structure
+      .getAllTraits()
+      .asScala
+      .find(_._1 == derivedFromTraitId)
+      .map(_._2)
+
+    derivedFromTrait match {
+      case None => Nil
+      case Some(traitValue) =>
+        val derivationsArray: List[Node] =
+          traitValue.toNode().expectArrayNode().asScala.toList
+
+        val resolved: List[(DerivedSource, List[(String, String, DerivedExpr)])] =
+          derivationsArray.flatMap { derivationNode: Node =>
+            val obj: ObjectNode = derivationNode.expectObjectNode()
+            extractSingleDerivationEntry(obj, structure)
+          }
+
+        if (resolved.isEmpty) Nil
+        else {
+          val allSources: List[DerivedSource] = resolved.map(_._1)
+          val allFieldExprs: List[(String, String, DerivedExpr)] =
+            resolved.flatMap(_._2)
+
+          if (allFieldExprs.isEmpty) Nil
+          else {
+            val mappedFieldNames: Set[String] =
+              allFieldExprs.map(_._1).toSet
+
+            val extraParams: List[Field] = targetFields.filter {
+              field: Field =>
+                !mappedFieldNames.contains(field.name) &&
+                field.modifier.required &&
+                field.modifier.default.isEmpty
+            }
+
+            List(DerivedConstructor(
+              sources = allSources,
+              fieldExpressions = allFieldExprs,
+              extraParams = extraParams
+            ))
+          }
+        }
+    }
+  }
+
+  private def extractSingleDerivationEntry(
+      obj: ObjectNode,
+      targetStructure: StructureShape
+  ): Option[(DerivedSource, List[(String, String, DerivedExpr)])] = {
+    val sourceIdStr: Option[String] =
+      obj.getMember("source").asScala.map(_.expectStringNode().getValue())
+
+    sourceIdStr.flatMap { idStr: String =>
+      val sourceShapeId: ShapeId = ShapeId.from(idStr)
+      val shapeOpt: Option[Shape] = model.getShape(sourceShapeId).asScala
+      if (shapeOpt.isEmpty) {
+        System.err.println(
+          s"[WARNING] @derivedFrom: source shape '$idStr' not found in model, skipping derivation entry"
+        )
+      }
+      shapeOpt.flatMap { sourceShape: Shape =>
+        val structOpt: Option[StructureShape] =
+          sourceShape.asStructureShape().asScala
+        if (structOpt.isEmpty) {
+          System.err.println(
+            s"[WARNING] @derivedFrom: source '$idStr' is not a structure shape, skipping derivation entry"
+          )
+        }
+        structOpt.map { sourceStructure: StructureShape =>
+            val sourceName: String = sourceShapeId.getName()
+            val paramName: String =
+              obj
+                .getMember("as")
+                .asScala
+                .map(_.expectStringNode().getValue())
+                .getOrElse(uncapitalise(sourceName))
+
+            val mappingsNode: ObjectNode = obj
+              .getMember("mappings")
+              .asScala
+              .map(_.expectObjectNode())
+              .getOrElse(ObjectNode.builder().build())
+
+            val fieldExpressions: List[(String, String, DerivedExpr)] =
+              mappingsNode
+                .getMembers()
+                .asScala
+                .flatMap { case (key: StringNode, value: Node) =>
+                  val targetFieldName: String = key.getValue()
+                  val exprString: String = value.expectStringNode().getValue()
+                  DerivedExprParser.parse(exprString) match {
+                    case Right(expr: DerivedExpr) =>
+                      validateExpr(expr, sourceStructure, exprString) match {
+                        case Right(_) =>
+                          val typeCheckResult: Either[String, Unit] =
+                            checkExprTypeCompatibility(
+                              expr,
+                              sourceStructure,
+                              targetFieldName,
+                              targetStructure,
+                              exprString
+                            )
+                          typeCheckResult match {
+                            case Right(_) =>
+                              val resolved: DerivedExpr =
+                                resolveExprOptionality(expr, sourceStructure)
+                              val exprIsOptional: Boolean =
+                                isExprResultOptional(resolved)
+                              val targetIsRequired: Boolean =
+                                targetStructure
+                                  .getMember(targetFieldName)
+                                  .asScala
+                                  .exists(_.hasTrait(classOf[RequiredTrait]))
+                              if (exprIsOptional && targetIsRequired) {
+                                System.err.println(
+                                  s"[WARNING] @derivedFrom on ${sourceShapeId.getName()}: expression '$exprString' produces an optional value but target field '$targetFieldName' is required"
+                                )
+                                List.empty[(String, String, DerivedExpr)]
+                              } else
+                                List((targetFieldName, paramName, resolved))
+                            case Left(typeErr: String) =>
+                              System.err.println(
+                                s"[WARNING] @derivedFrom on ${sourceShapeId.getName()}: $typeErr"
+                              )
+                              List.empty[(String, String, DerivedExpr)]
+                          }
+                        case Left(err: String) =>
+                          System.err.println(
+                            s"[WARNING] @derivedFrom on ${sourceShapeId.getName()}: $err"
+                          )
+                          List.empty[(String, String, DerivedExpr)]
+                      }
+                    case Left(parseErr: DerivedExprParser.ParseError) =>
+                      System.err.println(
+                        s"[WARNING] @derivedFrom on ${sourceShapeId.getName()}: failed to parse expression '$exprString': $parseErr"
+                      )
+                      List.empty[(String, String, DerivedExpr)]
+                  }
+                }
+                .toList
+
+            val sourceType: Type = Type.Ref(
+              sourceShapeId.getNamespace(),
+              sourceShapeId.getName()
+            )
+
+            val derivedSource: DerivedSource = DerivedSource(
+              sourceName = sourceName,
+              sourceType = sourceType,
+              paramName = paramName
+            )
+
+            (derivedSource, fieldExpressions)
+        }
+      }
+    }
+  }
+
+  private sealed trait LiteralType
+
+  private object LiteralType {
+    case object StringLiteralType extends LiteralType
+    case object NumberLiteralType extends LiteralType
+    case object BooleanLiteralType extends LiteralType
+  }
+
+  private sealed trait FunctionValueType
+
+  private object FunctionValueType {
+    case class ShapeValue(shape: Shape) extends FunctionValueType
+    case class LiteralValue(literalType: LiteralType) extends FunctionValueType
+  }
+
+  private sealed trait PredicateValueType
+
+  private object PredicateValueType {
+    case class ShapeValue(shape: Shape) extends PredicateValueType
+    case class LiteralValue(literalType: LiteralType) extends PredicateValueType
+  }
+
+  private sealed trait ComparisonKind
+
+  private object ComparisonKind {
+    case object NumericKind extends ComparisonKind
+    case object StringKind extends ComparisonKind
+    case object BooleanKind extends ComparisonKind
+    case object UnsupportedKind extends ComparisonKind
+  }
+
+  private def literalType(literal: LiteralExpr): LiteralType = literal match {
+    case LiteralExpr.StringLiteral(_)  => LiteralType.StringLiteralType
+    case LiteralExpr.NumberLiteral(_)  => LiteralType.NumberLiteralType
+    case LiteralExpr.BooleanLiteral(_) => LiteralType.BooleanLiteralType
+  }
+
+  private def isNumericShape(shape: Shape): Boolean = {
+    val shapeType: ShapeType = shape.getType()
+    shapeType match {
+      case ShapeType.BYTE        => true
+      case ShapeType.SHORT       => true
+      case ShapeType.INTEGER     => true
+      case ShapeType.LONG        => true
+      case ShapeType.FLOAT       => true
+      case ShapeType.DOUBLE      => true
+      case ShapeType.BIG_DECIMAL => true
+      case ShapeType.BIG_INTEGER => true
+      case _                     => false
+    }
+  }
+
+  private def toComparisonKind(
+      valueType: PredicateValueType
+  ): ComparisonKind = valueType match {
+    case PredicateValueType.ShapeValue(shape: Shape) =>
+      val shapeType: ShapeType = shape.getType()
+      if (isNumericShape(shape)) ComparisonKind.NumericKind
+      else
+        shapeType match {
+          case ShapeType.STRING  => ComparisonKind.StringKind
+          case ShapeType.BOOLEAN => ComparisonKind.BooleanKind
+          case _                 => ComparisonKind.UnsupportedKind
+        }
+    case PredicateValueType.LiteralValue(literalKind: LiteralType) =>
+      literalKind match {
+        case LiteralType.StringLiteralType  => ComparisonKind.StringKind
+        case LiteralType.NumberLiteralType  => ComparisonKind.NumericKind
+        case LiteralType.BooleanLiteralType => ComparisonKind.BooleanKind
+      }
+  }
+
+  private def isBooleanPredicateType(
+      valueType: PredicateValueType
+  ): Boolean =
+    toComparisonKind(valueType) == ComparisonKind.BooleanKind
+
+  private def literalCompatibleWithShape(
+      literal: LiteralExpr,
+      targetShape: Shape
+  ): Boolean = {
+    val literalKind: LiteralType = literalType(literal)
+    val targetKind: ComparisonKind =
+      toComparisonKind(PredicateValueType.ShapeValue(targetShape))
+    literalKind match {
+      case LiteralType.StringLiteralType =>
+        targetKind == ComparisonKind.StringKind
+      case LiteralType.NumberLiteralType =>
+        targetKind == ComparisonKind.NumericKind
+      case LiteralType.BooleanLiteralType =>
+        targetKind == ComparisonKind.BooleanKind
+    }
+  }
+
+  private def resolvePredicateValueType(
+      expr: DerivedExpr,
+      contextStructure: Option[StructureShape],
+      elementShape: Shape,
+      exprString: String
+  ): Either[String, PredicateValueType] = expr match {
+    case DerivedExpr.Identifier(_, _) | DerivedExpr.SubExpr(_, _) =>
+      contextStructure match {
+        case None =>
+          val exprName: String = exprToString(expr)
+          Left(
+            s"expression '$exprString': predicate expression '$exprName' requires a structure element type"
+          )
+        case Some(struct: StructureShape) =>
+          resolveExprTargetShape(expr, struct) match {
+            case Some(target: Shape) =>
+              Right(PredicateValueType.ShapeValue(target))
+            case None =>
+              val exprName: String = exprToString(expr)
+              Left(
+                s"expression '$exprString': predicate expression '$exprName' cannot resolve its type"
+              )
+          }
+      }
+    case DerivedExpr.Current =>
+      Right(PredicateValueType.ShapeValue(elementShape))
+    case DerivedExpr.Literal(literal: LiteralExpr) =>
+      Right(PredicateValueType.LiteralValue(literalType(literal)))
+    case _ =>
+      val exprName: String = exprToString(expr)
+      Left(
+        s"expression '$exprString': predicate expression '$exprName' is not supported"
+      )
+  }
+
+  private def validateComparisonTypes(
+      op: ComparisonOp,
+      leftType: PredicateValueType,
+      rightType: PredicateValueType,
+      exprString: String
+  ): Either[String, Unit] = {
+    val leftKind: ComparisonKind = toComparisonKind(leftType)
+    val rightKind: ComparisonKind = toComparisonKind(rightType)
+    val orderingOps: Set[ComparisonOp] =
+      Set(ComparisonOp.Lt, ComparisonOp.Lte, ComparisonOp.Gt, ComparisonOp.Gte)
+    if (orderingOps.contains(op)) {
+      if (
+        leftKind == ComparisonKind.NumericKind && rightKind == ComparisonKind.NumericKind
+      ) Right(())
+      else
+        Left(
+          s"expression '$exprString': '${op.symbol}' requires numeric operands"
+        )
+    } else {
+      if (
+        leftKind == rightKind && leftKind != ComparisonKind.UnsupportedKind
+      ) Right(())
+      else
+        Left(
+          s"expression '$exprString': '${op.symbol}' operands must have compatible types"
+        )
+    }
+  }
+
+  private def validatePredicate(
+      predicate: PredicateExpr,
+      contextStructure: Option[StructureShape],
+      elementShape: Shape,
+      exprString: String
+  ): Either[String, Unit] = predicate match {
+    case PredicateExpr.Comparison(left, op, right) =>
+      for {
+        leftType <- resolvePredicateValueType(
+          left,
+          contextStructure,
+          elementShape,
+          exprString
+        )
+        rightType <- resolvePredicateValueType(
+          right,
+          contextStructure,
+          elementShape,
+          exprString
+        )
+        _ <- validateComparisonTypes(op, leftType, rightType, exprString)
+      } yield ()
+    case PredicateExpr.AndPred(left, right) =>
+      validatePredicate(left, contextStructure, elementShape, exprString)
+        .flatMap((_: Unit) =>
+          validatePredicate(right, contextStructure, elementShape, exprString)
+        )
+    case PredicateExpr.OrPred(left, right) =>
+      validatePredicate(left, contextStructure, elementShape, exprString)
+        .flatMap((_: Unit) =>
+          validatePredicate(right, contextStructure, elementShape, exprString)
+        )
+    case PredicateExpr.NotPred(inner) =>
+      validatePredicate(inner, contextStructure, elementShape, exprString)
+    case PredicateExpr.LiteralPred(literal: LiteralExpr) =>
+      literalType(literal) match {
+        case LiteralType.BooleanLiteralType => Right(())
+        case _ =>
+          Left(
+            s"expression '$exprString': predicate literal must be boolean"
+          )
+      }
+    case PredicateExpr.ExprPred(expr: DerivedExpr) =>
+      resolvePredicateValueType(
+        expr,
+        contextStructure,
+        elementShape,
+        exprString
+      ).flatMap { valueType: PredicateValueType =>
+        if (isBooleanPredicateType(valueType)) Right(())
+        else
+          Left(
+            s"expression '$exprString': predicate expression must evaluate to boolean"
+          )
+      }
+  }
+
+  private[internals] def validateExpr(
+      expr: DerivedExpr,
+      contextShape: StructureShape,
+      exprString: String
+  ): Either[String, Unit] =
+    validateExprWithContext(expr, Some(contextShape), None, exprString)
+
+  private def validateExprWithContext(
+      expr: DerivedExpr,
+      contextStructure: Option[StructureShape],
+      currentShape: Option[Shape],
+      exprString: String
+  ): Either[String, Unit] = expr match {
+    case DerivedExpr.Identifier(name, _) =>
+      contextStructure match {
+        case Some(struct: StructureShape) =>
+          val memberOpt: Option[MemberShape] =
+            struct.getMember(name).asScala
+          memberOpt match {
+            case None =>
+              Left(
+                s"expression '$exprString': member '$name' does not exist on ${struct.getId()}"
+              )
+            case Some(_) => Right(())
+          }
+        case None =>
+          Left(
+            s"expression '$exprString': member '$name' cannot be resolved without a structure context"
+          )
+      }
+
+    case DerivedExpr.SubExpr(left, right) =>
+      validateExprWithContext(left, contextStructure, currentShape, exprString)
+        .flatMap { _: Unit =>
+          contextStructure match {
+            case Some(struct: StructureShape) =>
+              resolveIdentifierTargetStructure(left, struct) match {
+                case Some(nextShape: StructureShape) =>
+                  validateExprWithContext(
+                    right,
+                    Some(nextShape),
+                    None,
+                    exprString
+                  )
+                case None =>
+                  val leftName: String = exprToString(left)
+                  Left(
+                    s"expression '$exprString': '$leftName' does not resolve to a structure shape"
+                  )
+              }
+            case None =>
+              val leftName: String = exprToString(left)
+              Left(
+                s"expression '$exprString': '$leftName' does not resolve to a structure shape"
+              )
+          }
+        }
+
+    case DerivedExpr.WildcardProjection(source, projected) =>
+      validateExprWithContext(source, contextStructure, currentShape, exprString)
+        .flatMap { _: Unit =>
+          val sourceName: String = exprToString(source)
+          resolveExprTargetShapeWithContext(
+            source,
+            contextStructure,
+            currentShape
+          ) match {
+            case Some(targetShape: Shape) =>
+              targetShape.asListShape().asScala match {
+                case None =>
+                  Left(
+                    s"expression '$exprString': '[*]' requires a list type but '$sourceName' is ${targetShape.getType()}"
+                  )
+                case Some(listShape: ListShape) =>
+                  model
+                    .getShape(listShape.getMember().getTarget())
+                    .asScala
+                    .flatMap(_.asStructureShape().asScala) match {
+                    case Some(memberStruct: StructureShape) =>
+                      validateExprWithContext(
+                        projected,
+                        Some(memberStruct),
+                        None,
+                        exprString
+                      )
+                    case None => Right(())
+                  }
+              }
+            case None =>
+              Left(
+                s"expression '$exprString': cannot resolve type of '$sourceName'"
+              )
+          }
+        }
+
+    case DerivedExpr.Flatten(source) =>
+      validateExprWithContext(source, contextStructure, currentShape, exprString)
+        .flatMap { _: Unit =>
+          val sourceName: String = exprToString(source)
+          resolveExprTargetShapeWithContext(
+            source,
+            contextStructure,
+            currentShape
+          ) match {
+            case Some(targetShape: Shape) =>
+              targetShape.asListShape().asScala match {
+                case None =>
+                  Left(
+                    s"expression '$exprString': '[]' requires a list type but '$sourceName' is ${targetShape.getType()}"
+                  )
+                case Some(listShape: ListShape) =>
+                  val memberTarget: Option[Shape] =
+                    model.getShape(listShape.getMember().getTarget()).asScala
+                  memberTarget.flatMap(_.asListShape().asScala) match {
+                    case None =>
+                      Left(
+                        s"expression '$exprString': '[]' requires a list-of-lists but '$sourceName' member is not a list"
+                      )
+                    case Some(_) => Right(())
+                  }
+              }
+            case None =>
+              Left(
+                s"expression '$exprString': cannot resolve type of '$sourceName'"
+              )
+          }
+        }
+
+    case DerivedExpr.Current => Right(())
+
+    case DerivedExpr.Literal(_) => Right(())
+
+    case DerivedExpr.FilterExpr(source, predicate) =>
+      validateExprWithContext(source, contextStructure, currentShape, exprString)
+        .flatMap { _: Unit =>
+          val sourceName: String = exprToString(source)
+          resolveExprTargetShapeWithContext(
+            source,
+            contextStructure,
+            currentShape
+          ) match {
+            case Some(targetShape: Shape) =>
+              targetShape.asListShape().asScala match {
+                case None =>
+                  Left(
+                    s"expression '$exprString': '[?]' requires a list type but '$sourceName' is ${targetShape.getType()}"
+                  )
+                case Some(listShape: ListShape) =>
+                  val memberTarget: Option[Shape] =
+                    model.getShape(listShape.getMember().getTarget()).asScala
+                  val memberStructure: Option[StructureShape] =
+                    memberTarget.flatMap(_.asStructureShape().asScala)
+                  memberTarget match {
+                    case None =>
+                      Left(
+                        s"expression '$exprString': cannot resolve list member type for '$sourceName'"
+                      )
+                    case Some(elementShape: Shape) =>
+                      validatePredicate(
+                        predicate,
+                        memberStructure,
+                        elementShape,
+                        exprString
+                      )
+                  }
+              }
+            case None =>
+              Left(
+                s"expression '$exprString': cannot resolve type of '$sourceName'"
+              )
+          }
+        }
+
+    case DerivedExpr.FunctionCall(name: String, args: List[ExprArg]) =>
+      resolveFunctionCallValueType(
+        name,
+        args,
+        contextStructure,
+        currentShape,
+        exprString
+      ).map((_: FunctionValueType) => ())
+
+    case DerivedExpr.PipeExpr(left, right) =>
+      validateExprWithContext(left, contextStructure, currentShape, exprString)
+        .flatMap { _: Unit =>
+          val leftValueType: Either[String, FunctionValueType] =
+            resolveExprValueType(left, contextStructure, currentShape, exprString)
+          leftValueType.flatMap { valueType: FunctionValueType =>
+            val nextCurrentShape: Option[Shape] = valueType match {
+              case FunctionValueType.ShapeValue(shape: Shape) => Some(shape)
+              case FunctionValueType.LiteralValue(literalType: LiteralType) =>
+                shapeForLiteralType(literalType)
+            }
+            nextCurrentShape match {
+              case Some(shape: Shape) =>
+                val nextContext: Option[StructureShape] =
+                  shape.asStructureShape().asScala
+                validateExprWithContext(
+                  right,
+                  nextContext,
+                  Some(shape),
+                  exprString
+                )
+              case None =>
+                Left(
+                  s"expression '$exprString': pipe expression cannot resolve the left-hand side type"
+                )
+            }
+          }
+        }
+
+    case DerivedExpr.IndexExpr(source, _) =>
+      validateExprWithContext(source, contextStructure, currentShape, exprString)
+        .flatMap { _: Unit =>
+          resolveExprTargetShapeWithContext(
+            source,
+            contextStructure,
+            currentShape
+          ) match {
+            case Some(targetShape: Shape) =>
+              targetShape.asListShape().asScala match {
+                case None =>
+                  val sourceName: String = exprToString(source)
+                  Left(
+                    s"expression '$exprString': index expression requires a list type but '$sourceName' is ${targetShape.getType()}"
+                  )
+                case Some(_) => Right(())
+              }
+            case None =>
+              val sourceName: String = exprToString(source)
+              Left(
+                s"expression '$exprString': cannot resolve type of '$sourceName'"
+              )
+          }
+        }
+  }
+
+  private[internals] def isExprResultOptional(expr: DerivedExpr): Boolean =
+    expr match {
+      case DerivedExpr.Identifier(_, isOptional) => isOptional
+      case DerivedExpr.SubExpr(left, right) =>
+        isExprResultOptional(left) || isExprResultOptional(right)
+      case DerivedExpr.WildcardProjection(source, _) =>
+        isExprResultOptional(source)
+      case DerivedExpr.Flatten(source) =>
+        isExprResultOptional(source)
+      case DerivedExpr.FilterExpr(source, _) =>
+        isExprResultOptional(source)
+      case DerivedExpr.IndexExpr(source, _) =>
+        isExprResultOptional(source)
+      case DerivedExpr.Current  => false
+      case DerivedExpr.Literal(_) => false
+      case DerivedExpr.FunctionCall(_, _) => false
+      case DerivedExpr.PipeExpr(left, right) =>
+        isExprResultOptional(left) || isExprResultOptional(right)
+    }
+
+  private[internals] def exprToString(expr: DerivedExpr): String = expr match {
+    case DerivedExpr.Identifier(name, _) => name
+    case DerivedExpr.Current             => "@"
+    case DerivedExpr.SubExpr(left, right) =>
+      s"${exprToString(left)}.${exprToString(right)}"
+    case DerivedExpr.WildcardProjection(src, proj) =>
+      s"${exprToString(src)}[*].${exprToString(proj)}"
+    case DerivedExpr.Flatten(src) =>
+      s"${exprToString(src)}[]"
+    case DerivedExpr.Literal(literal: LiteralExpr) =>
+      literalToString(literal)
+    case DerivedExpr.FilterExpr(source, predicate) =>
+      s"${exprToString(source)}[?${predicateToString(predicate)}]"
+    case DerivedExpr.FunctionCall(name, args) =>
+      val renderedArgs: String = args.map(exprArgToString).mkString(", ")
+      s"$name($renderedArgs)"
+    case DerivedExpr.PipeExpr(left, right) =>
+      s"${exprToString(left)} | ${exprToString(right)}"
+    case DerivedExpr.IndexExpr(source, index) =>
+      s"${exprToString(source)}[$index]"
+  }
+
+  private def literalToString(literal: LiteralExpr): String = {
+    val escaped: String = literal match {
+      case LiteralExpr.StringLiteral(value: String) =>
+        val inner: String = value
+          .replace("\\\\", "\\\\\\\\")
+          .replace("'", "\\\\'")
+        s"'$inner'"
+      case LiteralExpr.NumberLiteral(value: BigDecimal) =>
+        s"`${value.toString}`"
+      case LiteralExpr.BooleanLiteral(value: Boolean) =>
+        s"`${value.toString}`"
+    }
+    escaped
+  }
+
+  private def exprArgToString(arg: ExprArg): String = arg match {
+    case ExprArg.ExprValue(value: DerivedExpr) => exprToString(value)
+    case ExprArg.ExprRef(value: DerivedExpr)   => s"&${exprToString(value)}"
+  }
+
+  private def predicateToString(predicate: PredicateExpr): String =
+    predicate match {
+      case PredicateExpr.Comparison(left, op, right) =>
+        s"${exprToString(left)} ${op.symbol} ${exprToString(right)}"
+      case PredicateExpr.AndPred(left, right) =>
+        s"(${predicateToString(left)} && ${predicateToString(right)})"
+      case PredicateExpr.OrPred(left, right) =>
+        s"(${predicateToString(left)} || ${predicateToString(right)})"
+      case PredicateExpr.NotPred(inner) =>
+        s"!(${predicateToString(inner)})"
+      case PredicateExpr.LiteralPred(literal: LiteralExpr) =>
+        literalToString(literal)
+      case PredicateExpr.ExprPred(expr: DerivedExpr) =>
+        exprToString(expr)
+    }
+
+  private def checkExprTypeCompatibility(
+      expr: DerivedExpr,
+      sourceStructure: StructureShape,
+      targetFieldName: String,
+      targetStructure: StructureShape,
+      exprString: String
+  ): Either[String, Unit] = {
+    val targetMemberOpt: Option[MemberShape] =
+      targetStructure.getMember(targetFieldName).asScala
+    targetMemberOpt match {
+      case None =>
+        Left(
+          s"expression '$exprString': target field '$targetFieldName' does not exist on ${targetStructure.getId()}"
+        )
+      case Some(targetMember: MemberShape) =>
+        val targetShapeId: ShapeId = targetMember.getTarget()
+        resolveExprResultShapeId(expr, sourceStructure, targetShapeId)
+    }
+  }
+
+  private def resolveExprResultShapeId(
+      expr: DerivedExpr,
+      contextShape: StructureShape,
+      targetShapeId: ShapeId
+  ): Either[String, Unit] = expr match {
+    case DerivedExpr.Identifier(name, _) =>
+      val memberOpt: Option[MemberShape] =
+        contextShape.getMember(name).asScala
+      memberOpt match {
+        case None => Right(())
+        case Some(member: MemberShape) =>
+          val exprShapeId: ShapeId = member.getTarget()
+          if (exprShapeId == targetShapeId) Right(())
+          else
+            Left(
+              s"expression '${exprToString(expr)}': type mismatch — expression resolves to '${exprShapeId.getName()}' but target expects '${targetShapeId.getName()}'"
+            )
+      }
+
+    case DerivedExpr.SubExpr(left, right) =>
+      resolveIdentifierTargetStructure(left, contextShape) match {
+        case Some(nextShape: StructureShape) =>
+          resolveExprResultShapeId(right, nextShape, targetShapeId)
+        case None => Right(())
+      }
+
+    case DerivedExpr.WildcardProjection(source, projected) =>
+      val targetShape: Option[Shape] =
+        model.getShape(targetShapeId).asScala
+      targetShape.flatMap(_.asListShape().asScala) match {
+        case None =>
+          Left(
+            s"expression '${exprToString(expr)}': target field expects '${targetShapeId.getName()}' but expression produces a list"
+          )
+        case Some(targetList: ListShape) =>
+          val targetMemberShapeId: ShapeId =
+            targetList.getMember().getTarget()
+          resolveExprTargetShape(source, contextShape).flatMap(
+            _.asListShape().asScala
+          ) match {
+            case None => Right(())
+            case Some(sourceList: ListShape) =>
+              val sourceMemberTarget: Option[Shape] =
+                model.getShape(sourceList.getMember().getTarget()).asScala
+              sourceMemberTarget.flatMap(_.asStructureShape().asScala) match {
+                case Some(memberStruct: StructureShape) =>
+                  resolveExprResultShapeId(
+                    projected,
+                    memberStruct,
+                    targetMemberShapeId
+                  )
+                case None => Right(())
+              }
+          }
+      }
+
+    case DerivedExpr.Flatten(source) =>
+      val targetShape: Option[Shape] =
+        model.getShape(targetShapeId).asScala
+      targetShape.flatMap(_.asListShape().asScala) match {
+        case None =>
+          Left(
+            s"expression '${exprToString(expr)}': target field expects '${targetShapeId.getName()}' but expression produces a list"
+          )
+        case Some(targetList: ListShape) =>
+          val targetMemberShapeId: ShapeId =
+            targetList.getMember().getTarget()
+          resolveExprTargetShape(source, contextShape).flatMap(
+            _.asListShape().asScala
+          ) match {
+            case None => Right(())
+            case Some(outerList: ListShape) =>
+              val innerListOpt: Option[ListShape] =
+                model
+                  .getShape(outerList.getMember().getTarget())
+                  .asScala
+                  .flatMap(_.asListShape().asScala)
+              innerListOpt match {
+                case None => Right(())
+                case Some(innerList: ListShape) =>
+                  val innerMemberShapeId: ShapeId =
+                    innerList.getMember().getTarget()
+                  if (innerMemberShapeId == targetMemberShapeId) Right(())
+                  else
+                    Left(
+                      s"expression '${exprToString(expr)}': type mismatch — flattened element type '${innerMemberShapeId.getName()}' doesn't match target list element type '${targetMemberShapeId.getName()}'"
+                    )
+              }
+          }
+      }
+
+    case DerivedExpr.Current =>
+      if (contextShape.getId() == targetShapeId) Right(())
+      else
+        Left(
+          s"expression '${exprToString(expr)}': type mismatch — expression resolves to '${contextShape.getId().getName()}' but target expects '${targetShapeId.getName()}'"
+        )
+
+    case DerivedExpr.Literal(literal: LiteralExpr) =>
+      val targetShapeOpt: Option[Shape] =
+        model.getShape(targetShapeId).asScala
+      targetShapeOpt match {
+        case None => Right(())
+        case Some(targetShape: Shape) =>
+          if (literalCompatibleWithShape(literal, targetShape)) Right(())
+          else
+            Left(
+              s"expression '${exprToString(expr)}': literal type does not match target '${targetShapeId.getName()}'"
+            )
+      }
+
+    case DerivedExpr.FilterExpr(source, _) =>
+      val targetShapeOpt: Option[Shape] =
+        model.getShape(targetShapeId).asScala
+      targetShapeOpt.flatMap(_.asListShape().asScala) match {
+        case None =>
+          Left(
+            s"expression '${exprToString(expr)}': target field expects '${targetShapeId.getName()}' but expression produces a list"
+          )
+        case Some(targetList: ListShape) =>
+          resolveExprTargetShape(source, contextShape).flatMap(
+            _.asListShape().asScala
+          ) match {
+            case None => Right(())
+            case Some(sourceList: ListShape) =>
+              val sourceMemberShapeId: ShapeId =
+                sourceList.getMember().getTarget()
+              val targetMemberShapeId: ShapeId =
+                targetList.getMember().getTarget()
+              if (sourceMemberShapeId == targetMemberShapeId) Right(())
+              else
+                Left(
+                  s"expression '${exprToString(expr)}': type mismatch — filtered element type '${sourceMemberShapeId.getName()}' doesn't match target list element type '${targetMemberShapeId.getName()}'"
+                )
+          }
+      }
+
+    case DerivedExpr.IndexExpr(source, _) =>
+      resolveExprTargetShape(source, contextShape).flatMap(
+        _.asListShape().asScala
+      ) match {
+        case None => Right(())
+        case Some(sourceList: ListShape) =>
+          val sourceMemberShapeId: ShapeId =
+            sourceList.getMember().getTarget()
+          if (sourceMemberShapeId == targetShapeId) Right(())
+          else
+            Left(
+              s"expression '${exprToString(expr)}': type mismatch — indexed element type '${sourceMemberShapeId.getName()}' doesn't match target '${targetShapeId.getName()}'"
+            )
+      }
+
+    case DerivedExpr.FunctionCall(name: String, args: List[ExprArg]) =>
+      resolveFunctionCallValueType(
+        name,
+        args,
+        Some(contextShape),
+        None,
+        exprToString(expr)
+      ).flatMap {
+        case FunctionValueType.ShapeValue(resultShape: Shape) =>
+          val targetShapeOpt: Option[Shape] =
+            model.getShape(targetShapeId).asScala
+          targetShapeOpt match {
+            case None => Right(())
+            case Some(targetShape: Shape) =>
+              (resultShape.asListShape().asScala, targetShape.asListShape().asScala) match {
+                case (Some(resultList: ListShape), Some(targetList: ListShape)) =>
+                  val resultMember: ShapeId = resultList.getMember().getTarget()
+                  val targetMember: ShapeId = targetList.getMember().getTarget()
+                  if (resultMember == targetMember) Right(())
+                  else
+                    Left(
+                      s"expression '${exprToString(expr)}': type mismatch — list element type '${resultMember.getName()}' doesn't match target list element type '${targetMember.getName()}'"
+                    )
+                case _ =>
+                  if (resultShape.getId() == targetShapeId) Right(())
+                  else
+                    Left(
+                      s"expression '${exprToString(expr)}': type mismatch — expression resolves to '${resultShape.getId().getName()}' but target expects '${targetShapeId.getName()}'"
+                    )
+              }
+          }
+        case FunctionValueType.LiteralValue(literalType: LiteralType) =>
+          val targetShapeOpt: Option[Shape] =
+            model.getShape(targetShapeId).asScala
+          targetShapeOpt match {
+            case None => Right(())
+            case Some(targetShape: Shape) =>
+              if (literalTypeCompatibleWithShape(literalType, targetShape))
+                Right(())
+              else
+                Left(
+                  s"expression '${exprToString(expr)}': literal type does not match target '${targetShapeId.getName()}'"
+                )
+          }
+      }
+
+    case DerivedExpr.PipeExpr(left, right) =>
+      val exprString: String = exprToString(expr)
+      val leftValueType: Either[String, FunctionValueType] =
+        resolveExprValueType(left, Some(contextShape), None, exprString)
+      leftValueType.flatMap { valueType: FunctionValueType =>
+        val nextCurrentShape: Option[Shape] = valueType match {
+          case FunctionValueType.ShapeValue(shape: Shape) => Some(shape)
+          case FunctionValueType.LiteralValue(literalType: LiteralType) =>
+            shapeForLiteralType(literalType)
+        }
+        nextCurrentShape match {
+          case Some(shape: Shape) =>
+            val nextContext: Option[StructureShape] =
+              shape.asStructureShape().asScala
+            resolveExprValueType(
+              right,
+              nextContext,
+              Some(shape),
+              exprString
+            ).flatMap {
+              case FunctionValueType.ShapeValue(resultShape: Shape) =>
+                compareResolvedShapeToTarget(resultShape, targetShapeId, expr)
+              case FunctionValueType.LiteralValue(literalType: LiteralType) =>
+                val targetShapeOpt: Option[Shape] =
+                  model.getShape(targetShapeId).asScala
+                targetShapeOpt match {
+                  case None => Right(())
+                  case Some(targetShape: Shape) =>
+                    if (literalTypeCompatibleWithShape(literalType, targetShape))
+                      Right(())
+                    else
+                      Left(
+                        s"expression '$exprString': literal type does not match target '${targetShapeId.getName()}'"
+                      )
+                }
+            }
+          case None =>
+            Left(
+              s"expression '$exprString': pipe expression cannot resolve the left-hand side type"
+            )
+        }
+      }
+  }
+
+  private def resolveExprTargetShape(
+      expr: DerivedExpr,
+      contextShape: StructureShape
+  ): Option[Shape] =
+    resolveExprTargetShapeWithContext(expr, Some(contextShape), None)
+
+  private def resolveExprTargetShapeWithContext(
+      expr: DerivedExpr,
+      contextStructure: Option[StructureShape],
+      currentShape: Option[Shape]
+  ): Option[Shape] = expr match {
+    case DerivedExpr.Identifier(name, _) =>
+      contextStructure.flatMap { struct: StructureShape =>
+        for {
+          member <- struct.getMember(name).asScala
+          target <- model.getShape(member.getTarget()).asScala
+        } yield target
+      }
+    case DerivedExpr.SubExpr(left, right) =>
+      contextStructure.flatMap { struct: StructureShape =>
+        resolveIdentifierTargetStructure(left, struct).flatMap {
+          nextShape: StructureShape =>
+            resolveExprTargetShapeWithContext(right, Some(nextShape), None)
+        }
+      }
+    case DerivedExpr.WildcardProjection(source, projected) =>
+      resolveExprTargetShapeWithContext(source, contextStructure, currentShape)
+        .flatMap(_.asListShape().asScala)
+        .flatMap { listShape: ListShape =>
+          val memberTargetOpt: Option[Shape] =
+            model.getShape(listShape.getMember().getTarget()).asScala
+          memberTargetOpt.flatMap(_.asStructureShape().asScala) match {
+            case Some(memberStruct: StructureShape) =>
+              resolveExprTargetShapeWithContext(
+                projected,
+                Some(memberStruct),
+                None
+              ).map { (projectedShape: Shape) =>
+                buildListShape(projectedShape.getId())
+              }
+            case None =>
+              Some(buildListShape(listShape.getMember().getTarget()))
+          }
+        }
+    case DerivedExpr.Flatten(source) =>
+      resolveExprTargetShapeWithContext(source, contextStructure, currentShape)
+        .flatMap(_.asListShape().asScala)
+        .flatMap { listShape: ListShape =>
+          val memberTargetOpt: Option[Shape] =
+            model.getShape(listShape.getMember().getTarget()).asScala
+          memberTargetOpt.flatMap(_.asListShape().asScala).map {
+            (innerList: ListShape) =>
+              buildListShape(innerList.getMember().getTarget())
+          }
+        }
+    case DerivedExpr.Current => currentShape.orElse(contextStructure)
+    case DerivedExpr.FilterExpr(source, _) =>
+      resolveExprTargetShapeWithContext(source, contextStructure, currentShape)
+        .flatMap(_.asListShape().asScala.map((shape: ListShape) => shape))
+    case DerivedExpr.IndexExpr(source, _) =>
+      resolveExprTargetShapeWithContext(source, contextStructure, currentShape)
+        .flatMap(_.asListShape().asScala)
+        .flatMap { listShape: ListShape =>
+          model.getShape(listShape.getMember().getTarget()).asScala
+        }
+    case DerivedExpr.FunctionCall(name: String, args: List[ExprArg]) =>
+      resolveFunctionCallValueType(
+        name,
+        args,
+        contextStructure,
+        currentShape,
+        exprToString(expr)
+      ).toOption.flatMap {
+        case FunctionValueType.ShapeValue(shape: Shape) => Some(shape)
+        case FunctionValueType.LiteralValue(literalType: LiteralType) =>
+          shapeForLiteralType(literalType)
+      }
+    case DerivedExpr.PipeExpr(left, right) =>
+      val exprString: String = exprToString(expr)
+      val leftValueType: Either[String, FunctionValueType] =
+        resolveExprValueType(left, contextStructure, currentShape, exprString)
+      leftValueType.toOption.flatMap { valueType: FunctionValueType =>
+        val nextShape: Option[Shape] = valueType match {
+          case FunctionValueType.ShapeValue(shape: Shape) => Some(shape)
+          case FunctionValueType.LiteralValue(literalType: LiteralType) =>
+            shapeForLiteralType(literalType)
+        }
+        nextShape.flatMap { shape: Shape =>
+          val nextContext: Option[StructureShape] =
+            shape.asStructureShape().asScala
+          resolveExprTargetShapeWithContext(
+            right,
+            nextContext,
+            Some(shape)
+          )
+        }
+      }
+    case _ => None
+  }
+
+  private def compareResolvedShapeToTarget(
+      resolvedShape: Shape,
+      targetShapeId: ShapeId,
+      expr: DerivedExpr
+  ): Either[String, Unit] = {
+    val targetShapeOpt: Option[Shape] =
+      model.getShape(targetShapeId).asScala
+    targetShapeOpt match {
+      case None => Right(())
+      case Some(targetShape: Shape) =>
+        (resolvedShape.asListShape().asScala, targetShape.asListShape().asScala) match {
+          case (Some(resultList: ListShape), Some(targetList: ListShape)) =>
+            val resultMember: ShapeId = resultList.getMember().getTarget()
+            val targetMember: ShapeId = targetList.getMember().getTarget()
+            if (resultMember == targetMember) Right(())
+            else
+              Left(
+                s"expression '${exprToString(expr)}': type mismatch — list element type '${resultMember.getName()}' doesn't match target list element type '${targetMember.getName()}'"
+              )
+          case _ =>
+            if (resolvedShape.getId() == targetShapeId) Right(())
+            else
+              Left(
+                s"expression '${exprToString(expr)}': type mismatch — expression resolves to '${resolvedShape.getId().getName()}' but target expects '${targetShapeId.getName()}'"
+              )
+        }
+    }
+  }
+
+  private[internals] def resolveExprOptionality(
+      expr: DerivedExpr,
+      contextShape: StructureShape
+  ): DerivedExpr = expr match {
+    case DerivedExpr.Identifier(name, _) =>
+      val memberOpt: Option[MemberShape] =
+        contextShape.getMember(name).asScala
+      val isOpt: Boolean = memberOpt.exists { m: MemberShape =>
+        !m.hasTrait(classOf[RequiredTrait])
+      }
+      DerivedExpr.Identifier(name, isOpt)
+
+    case DerivedExpr.SubExpr(left, right) =>
+      val resolvedLeft: DerivedExpr =
+        resolveExprOptionality(left, contextShape)
+      val nextShape: Option[StructureShape] =
+        resolveIdentifierTargetStructure(left, contextShape)
+      val resolvedRight: DerivedExpr = nextShape match {
+        case Some(s: StructureShape) => resolveExprOptionality(right, s)
+        case None                    => right
+      }
+      DerivedExpr.SubExpr(resolvedLeft, resolvedRight)
+
+    case DerivedExpr.WildcardProjection(source, projected) =>
+      val resolvedSource: DerivedExpr =
+        resolveExprOptionality(source, contextShape)
+      val listMemberStructure: Option[StructureShape] =
+        resolveListMemberStructure(source, contextShape)
+      val resolvedProjected: DerivedExpr = listMemberStructure match {
+        case Some(s: StructureShape) =>
+          resolveExprOptionality(projected, s)
+        case None => projected
+      }
+      DerivedExpr.WildcardProjection(resolvedSource, resolvedProjected)
+
+    case DerivedExpr.Flatten(source) =>
+      val resolvedSource: DerivedExpr =
+        resolveExprOptionality(source, contextShape)
+      DerivedExpr.Flatten(resolvedSource)
+    case DerivedExpr.FilterExpr(source, predicate) =>
+      val resolvedSource: DerivedExpr =
+        resolveExprOptionality(source, contextShape)
+      val listMemberStructure: Option[StructureShape] =
+        resolveListMemberStructure(source, contextShape)
+      val resolvedPredicate: PredicateExpr =
+        resolvePredicateOptionality(
+          predicate,
+          listMemberStructure,
+          contextShape
+        )
+      DerivedExpr.FilterExpr(resolvedSource, resolvedPredicate)
+    case DerivedExpr.Current => DerivedExpr.Current
+    case DerivedExpr.Literal(literal: LiteralExpr) =>
+      DerivedExpr.Literal(literal)
+    case DerivedExpr.FunctionCall(name: String, args: List[ExprArg]) =>
+      val resolvedArgs: List[ExprArg] = args.map {
+        case ExprArg.ExprValue(value: DerivedExpr) =>
+          ExprArg.ExprValue(resolveExprOptionality(value, contextShape))
+        case ExprArg.ExprRef(value: DerivedExpr) =>
+          ExprArg.ExprRef(resolveExprOptionality(value, contextShape))
+      }
+      DerivedExpr.FunctionCall(name, resolvedArgs)
+    case DerivedExpr.PipeExpr(left, right) =>
+      val resolvedLeft: DerivedExpr =
+        resolveExprOptionality(left, contextShape)
+      val resolvedRight: DerivedExpr =
+        resolveExprOptionality(right, contextShape)
+      DerivedExpr.PipeExpr(resolvedLeft, resolvedRight)
+    case DerivedExpr.IndexExpr(source, index) =>
+      val resolvedSource: DerivedExpr =
+        resolveExprOptionality(source, contextShape)
+      DerivedExpr.IndexExpr(resolvedSource, index)
+  }
+
+  private def resolvePredicateOptionality(
+      predicate: PredicateExpr,
+      contextStructure: Option[StructureShape],
+      contextShape: StructureShape
+  ): PredicateExpr = predicate match {
+    case PredicateExpr.Comparison(left, op, right) =>
+      val resolvedLeft: DerivedExpr = contextStructure match {
+        case Some(struct: StructureShape) =>
+          resolveExprOptionality(left, struct)
+        case None =>
+          resolveExprOptionality(left, contextShape)
+      }
+      val resolvedRight: DerivedExpr = contextStructure match {
+        case Some(struct: StructureShape) =>
+          resolveExprOptionality(right, struct)
+        case None =>
+          resolveExprOptionality(right, contextShape)
+      }
+      PredicateExpr.Comparison(resolvedLeft, op, resolvedRight)
+    case PredicateExpr.AndPred(left, right) =>
+      val resolvedLeft: PredicateExpr =
+        resolvePredicateOptionality(left, contextStructure, contextShape)
+      val resolvedRight: PredicateExpr =
+        resolvePredicateOptionality(right, contextStructure, contextShape)
+      PredicateExpr.AndPred(resolvedLeft, resolvedRight)
+    case PredicateExpr.OrPred(left, right) =>
+      val resolvedLeft: PredicateExpr =
+        resolvePredicateOptionality(left, contextStructure, contextShape)
+      val resolvedRight: PredicateExpr =
+        resolvePredicateOptionality(right, contextStructure, contextShape)
+      PredicateExpr.OrPred(resolvedLeft, resolvedRight)
+    case PredicateExpr.NotPred(inner) =>
+      val resolvedInner: PredicateExpr =
+        resolvePredicateOptionality(inner, contextStructure, contextShape)
+      PredicateExpr.NotPred(resolvedInner)
+    case PredicateExpr.LiteralPred(literal: LiteralExpr) =>
+      PredicateExpr.LiteralPred(literal)
+    case PredicateExpr.ExprPred(expr: DerivedExpr) =>
+      val resolvedExpr: DerivedExpr = contextStructure match {
+        case Some(struct: StructureShape) =>
+          resolveExprOptionality(expr, struct)
+        case None =>
+          resolveExprOptionality(expr, contextShape)
+      }
+      PredicateExpr.ExprPred(resolvedExpr)
+  }
+
+  private def resolveIdentifierTargetStructure(
+      expr: DerivedExpr,
+      contextShape: StructureShape
+  ): Option[StructureShape] = expr match {
+    case DerivedExpr.Identifier(name, _) =>
+      for {
+        member <- contextShape.getMember(name).asScala
+        target <- model.getShape(member.getTarget()).asScala
+        struct <- target.asStructureShape().asScala
+      } yield struct
+    case DerivedExpr.SubExpr(left, right) =>
+      resolveIdentifierTargetStructure(left, contextShape).flatMap {
+        nextShape: StructureShape =>
+          resolveIdentifierTargetStructure(right, nextShape)
+      }
+    case DerivedExpr.Current => Some(contextShape)
+    case _ => None
+  }
+
+  private def resolveListMemberStructure(
+      expr: DerivedExpr,
+      contextShape: StructureShape
+  ): Option[StructureShape] = expr match {
+    case DerivedExpr.Identifier(name, _) =>
+      for {
+        member <- contextShape.getMember(name).asScala
+        target <- model.getShape(member.getTarget()).asScala
+        listShape <- target.asListShape().asScala
+        memberTarget <- model.getShape(listShape.getMember().getTarget()).asScala
+        struct <- memberTarget.asStructureShape().asScala
+      } yield struct
+    case DerivedExpr.SubExpr(left, right) =>
+      resolveIdentifierTargetStructure(left, contextShape).flatMap {
+        nextShape: StructureShape =>
+          resolveListMemberStructure(right, nextShape)
+      }
+    case DerivedExpr.FilterExpr(source, _) =>
+      resolveListMemberStructure(source, contextShape)
+    case _ => None
+  }
 
 }
